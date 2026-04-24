@@ -1,10 +1,8 @@
-use std::path::Path;
-
-use codex_core::AuthManager;
-use codex_core::auth::AuthCredentialsStoreMode;
-use codex_core::auth::DEFAULT_OAUTH_NAMESPACE;
-use codex_core::auth::auth::OAuthAccountSummary;
-use codex_core::auth::auth::list_oauth_accounts;
+use crate::legacy_core::config::Config;
+use codex_login::AuthManager;
+use codex_login::DEFAULT_OAUTH_NAMESPACE;
+use codex_login::auth::OAuthAccountSummary;
+use codex_login::auth::list_oauth_accounts;
 
 pub(crate) enum ManualRotateOutcome {
     Rotated {
@@ -17,11 +15,9 @@ pub(crate) enum ManualRotateOutcome {
     Error(String),
 }
 
-pub(crate) fn manual_rotate_oauth_account(
-    codex_home: &Path,
-    auth_credentials_store_mode: AuthCredentialsStoreMode,
-    auth_manager: &AuthManager,
-) -> ManualRotateOutcome {
+pub(crate) fn manual_rotate_oauth_account(config: &Config) -> ManualRotateOutcome {
+    let auth_manager =
+        AuthManager::shared_from_config(config, /*enable_codex_api_key_env*/ true);
     let _ = auth_manager.reload();
 
     let Some(auth) = auth_manager.auth_cached() else {
@@ -52,7 +48,10 @@ pub(crate) fn manual_rotate_oauth_account(
         );
     };
 
-    let accounts = match list_oauth_accounts(codex_home, auth_credentials_store_mode) {
+    let accounts = match list_oauth_accounts(
+        config.codex_home.as_path(),
+        config.cli_auth_credentials_store_mode,
+    ) {
         Ok(accounts) => accounts,
         Err(err) => {
             return ManualRotateOutcome::Error(format!("Failed to load ChatGPT accounts: {err}"));

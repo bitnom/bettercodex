@@ -1,28 +1,29 @@
 use base64::Engine;
-use codex_core::AuthManager;
+use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::ModelClient;
-use codex_core::ModelProviderInfo;
 use codex_core::Prompt;
 use codex_core::ResponseEvent;
-use codex_core::WireApi;
-use codex_core::auth::AuthCredentialsStoreMode;
-use codex_core::auth::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
-use codex_core::built_in_model_providers;
 use codex_core::config::Config;
-use codex_core::error::CodexErr;
 use codex_core::test_support::construct_model_info_offline;
 use codex_core::test_support::get_model_offline;
-use codex_core::token_data::IdTokenInfo;
-use codex_core::token_data::TokenData;
+use codex_login::AuthManager;
+use codex_login::REFRESH_TOKEN_URL_OVERRIDE_ENV_VAR;
+use codex_login::TokenData;
 use codex_login::auth::add_oauth_account;
 use codex_login::auth::list_oauth_accounts;
+use codex_login::token_data::IdTokenInfo;
+use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::WireApi;
+use codex_model_provider_info::built_in_model_providers;
 use codex_otel::SessionTelemetry;
 use codex_otel::TelemetryAuthMode;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::error::CodexErr;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SessionSource;
+use codex_rollout_trace::InferenceTraceContext;
 use core_test_support::load_default_config_for_test;
 use core_test_support::load_sse_fixture_with_id_from_str;
 use futures::StreamExt;
@@ -96,8 +97,10 @@ fn sse_usage_limit_failed_after_output_item_added(id: &str) -> String {
 }
 
 fn token_data(access: &str, refresh: &str) -> TokenData {
-    let mut id_token = IdTokenInfo::default();
-    id_token.raw_jwt = minimal_jwt();
+    let id_token = IdTokenInfo {
+        raw_jwt: minimal_jwt(),
+        ..Default::default()
+    };
     TokenData {
         id_token,
         access_token: access.to_string(),
@@ -110,6 +113,17 @@ fn token_data_with_account(access: &str, refresh: &str, account_id: &str) -> Tok
     let mut data = token_data(access, refresh);
     data.account_id = Some(account_id.to_string());
     data
+}
+
+fn add_test_oauth_account(codex_home: &TempDir, tokens: TokenData, message: &str) -> String {
+    add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        tokens,
+        /*last_refresh*/ None,
+        /*label*/ None,
+    )
+    .expect(message)
 }
 
 fn minimal_jwt() -> String {
@@ -180,11 +194,11 @@ where
         conversation_id,
         model.as_str(),
         model_info.slug.as_str(),
-        None,
+        /*account_id*/ None,
         Some("test@test.com".to_string()),
         auth_manager.auth_mode().map(TelemetryAuthMode::from),
         "test_originator".to_string(),
-        false,
+        /*log_user_prompts*/ false,
         "test".to_string(),
         SessionSource::Exec,
     );
@@ -192,12 +206,13 @@ where
     let client = ModelClient::new(
         Some(auth_manager),
         conversation_id,
+        /*installation_id*/ "11111111-1111-4111-8111-111111111111".to_string(),
         provider,
         SessionSource::Exec,
         config.model_verbosity,
-        false,
-        false,
-        None,
+        /*enable_request_compression*/ false,
+        /*include_timing_metrics*/ false,
+        /*beta_features_header*/ None,
         config.oauth_rotation.clone(),
     );
     TestHarness {
@@ -235,6 +250,7 @@ async fn stream_prompt(
     harness: &mut TestHarness,
     prompt: &Prompt,
 ) -> Result<codex_core::ResponseStream, CodexErr> {
+    let disabled_trace = InferenceTraceContext::disabled();
     harness
         .client_session
         .stream(
@@ -243,14 +259,15 @@ async fn stream_prompt(
             &harness.session_telemetry,
             harness.effort,
             harness.summary,
-            None,
-            None,
+            /*service_tier*/ None,
+            /*turn_metadata_header*/ None,
+            &disabled_trace,
         )
         .await
 }
 
 fn openai_provider(server: &MockServer) -> ModelProviderInfo {
-    let mut provider = built_in_model_providers(None)["openai"].clone();
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
     provider.base_url = Some(format!("{}/v1", server.uri()));
     provider.request_max_retries = Some(0);
     provider.stream_max_retries = Some(0);
@@ -312,27 +329,22 @@ async fn rotates_on_429_and_uses_next_account() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data(a1_access, "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    let record2 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    let record2 = add_test_oauth_account(
+        &codex_home,
         token_data(a2_access, "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -396,27 +408,22 @@ async fn refreshes_on_401_and_reuses_same_account() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data(bad_access, "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    let record2 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    let record2 = add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -484,27 +491,22 @@ async fn refreshes_on_403_and_reuses_same_account() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data(bad_access, "refresh-403"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -567,27 +569,22 @@ async fn rotates_when_refresh_fails() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data("access-bad", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    let record2 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    let record2 = add_test_oauth_account(
+        &codex_home,
         token_data("access-good", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -630,27 +627,22 @@ async fn rotates_on_non_auth_failure() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    let record2 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    let record2 = add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -691,27 +683,22 @@ async fn respects_retry_after_http_date() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -747,30 +734,25 @@ async fn network_retries_apply_per_account() {
     drop(listener);
 
     let codex_home = TempDir::new().expect("temp dir");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
 
-    let mut provider = built_in_model_providers(None)["openai"].clone();
+    let mut provider = built_in_model_providers(/*openai_base_url*/ None)["openai"].clone();
     provider.base_url = Some(format!("http://{addr}/v1"));
     provider.request_max_retries = Some(0);
     provider.stream_max_retries = Some(0);
@@ -832,27 +814,22 @@ async fn errors_when_all_accounts_rate_limited() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -893,19 +870,17 @@ async fn single_account_fallback_does_not_set_cooldown() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
+        "add account 1",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -967,27 +942,22 @@ async fn rotates_on_payment_required_deactivated_workspace() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -1039,27 +1009,22 @@ async fn rotates_on_early_stream_usage_limit_failure() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -1111,27 +1076,22 @@ async fn rotates_on_usage_limit_after_output_item_added() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data("access-1", "refresh-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data("access-2", "refresh-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -1189,27 +1149,22 @@ async fn relogin_overrides_quarantined_account_by_account_id() {
         .await;
 
     let codex_home = TempDir::new().expect("temp dir");
-    let record1 = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let record1 = add_test_oauth_account(
+        &codex_home,
         token_data_with_account("access-bad", "refresh-1", "acct-1"),
-        None,
-        None,
-    )
-    .expect("add account 1");
-    add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+        "add account 1",
+    );
+    add_test_oauth_account(
+        &codex_home,
         token_data_with_account("access-good", "refresh-2", "acct-2"),
-        None,
-        None,
-    )
-    .expect("add account 2");
+        "add account 2",
+    );
 
     let auth_manager = AuthManager::shared(
         codex_home.path().to_path_buf(),
-        false,
+        /*enable_codex_api_key_env*/ false,
         AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
     );
     let provider = openai_provider(&server);
     let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
@@ -1226,14 +1181,11 @@ async fn relogin_overrides_quarantined_account_by_account_id() {
         .expect("record should exist");
     assert!(record1_account.health.requires_relogin);
 
-    let updated_record = add_oauth_account(
-        codex_home.path(),
-        AuthCredentialsStoreMode::File,
+    let updated_record = add_test_oauth_account(
+        &codex_home,
         token_data_with_account("access-new", "refresh-new", "acct-1"),
-        None,
-        None,
-    )
-    .expect("update account");
+        "update account",
+    );
     assert_eq!(updated_record, record1);
 
     let accounts = list_oauth_accounts(codex_home.path(), AuthCredentialsStoreMode::File)

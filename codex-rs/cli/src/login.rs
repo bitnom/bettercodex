@@ -7,17 +7,17 @@
 //! into a one-shot CLI command while still producing a durable `codex-login.log` artifact that
 //! support can request from users.
 
-use codex_core::CodexAuth;
-use codex_core::auth::AuthCredentialsStoreMode;
-use codex_core::auth::AuthMode;
-use codex_core::auth::CLIENT_ID;
-use codex_core::auth::login_with_api_key;
-use codex_core::auth::logout;
+use codex_app_server_protocol::AuthMode;
+use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::config::Config;
+use codex_login::CLIENT_ID;
+use codex_login::CodexAuth;
 use codex_login::ServerOptions;
 use codex_login::auth::list_oauth_accounts;
 use codex_login::auth::remove_all_oauth_accounts;
 use codex_login::auth::remove_oauth_account;
+use codex_login::login_with_api_key;
+use codex_login::logout_with_revoke;
 use codex_login::run_device_code_login;
 use codex_login::run_login_server;
 use codex_protocol::config_types::ForcedLoginMethod;
@@ -144,7 +144,7 @@ pub async fn run_login_with_chatgpt(cli_config_overrides: CliConfigOverrides) ->
     let forced_chatgpt_workspace_id = config.forced_chatgpt_workspace_id.clone();
 
     match login_with_chatgpt(
-        config.codex_home,
+        config.codex_home.to_path_buf(),
         forced_chatgpt_workspace_id,
         config.cli_auth_credentials_store_mode,
     )
@@ -232,7 +232,7 @@ pub async fn run_login_with_device_code(
     }
     let forced_chatgpt_workspace_id = config.forced_chatgpt_workspace_id.clone();
     let mut opts = ServerOptions::new(
-        config.codex_home,
+        config.codex_home.to_path_buf(),
         client_id.unwrap_or(CLIENT_ID.to_string()),
         forced_chatgpt_workspace_id,
         config.cli_auth_credentials_store_mode,
@@ -271,7 +271,7 @@ pub async fn run_login_with_device_code_fallback_to_browser(
 
     let forced_chatgpt_workspace_id = config.forced_chatgpt_workspace_id.clone();
     let mut opts = ServerOptions::new(
-        config.codex_home,
+        config.codex_home.to_path_buf(),
         client_id.unwrap_or(CLIENT_ID.to_string()),
         forced_chatgpt_workspace_id,
         config.cli_auth_credentials_store_mode,
@@ -335,6 +335,10 @@ pub async fn run_login_status(cli_config_overrides: CliConfigOverrides) -> ! {
                 eprintln!("Logged in using ChatGPT");
                 std::process::exit(0);
             }
+            AuthMode::AgentIdentity => {
+                eprintln!("Logged in using Agent Identity");
+                std::process::exit(0);
+            }
         },
         Ok(None) => {
             eprintln!("Not logged in");
@@ -353,8 +357,8 @@ pub async fn run_login_accounts(cli_config_overrides: CliConfigOverrides) -> ! {
     let accounts =
         match list_oauth_accounts(&config.codex_home, config.cli_auth_credentials_store_mode) {
             Ok(accounts) => accounts,
-            Err(e) => {
-                eprintln!("Error listing ChatGPT accounts: {e}");
+            Err(err) => {
+                eprintln!("Error listing ChatGPT accounts: {err}");
                 std::process::exit(1);
             }
         };
@@ -388,6 +392,7 @@ pub async fn run_login_accounts(cli_config_overrides: CliConfigOverrides) -> ! {
             id = account.record_id
         );
     }
+
     std::process::exit(0);
 }
 
@@ -402,17 +407,17 @@ pub async fn run_logout(
         let accounts =
             match list_oauth_accounts(&config.codex_home, config.cli_auth_credentials_store_mode) {
                 Ok(accounts) => accounts,
-                Err(e) => {
-                    eprintln!("Error listing ChatGPT accounts: {e}");
+                Err(err) => {
+                    eprintln!("Error listing ChatGPT accounts: {err}");
                     std::process::exit(1);
                 }
             };
         let matches: Vec<_> = accounts
             .iter()
-            .filter(|acc| {
-                acc.record_id == selector
-                    || acc.email.as_deref() == Some(selector.as_str())
-                    || acc.label.as_deref() == Some(selector.as_str())
+            .filter(|account| {
+                account.record_id == selector
+                    || account.email.as_deref() == Some(selector.as_str())
+                    || account.label.as_deref() == Some(selector.as_str())
             })
             .collect();
 
@@ -420,7 +425,6 @@ pub async fn run_logout(
             eprintln!("No ChatGPT account matches '{selector}'.");
             std::process::exit(1);
         }
-
         if matches.len() > 1 {
             eprintln!("Multiple ChatGPT accounts match '{selector}'. Use the record id instead.");
             std::process::exit(1);
@@ -440,8 +444,8 @@ pub async fn run_logout(
                 eprintln!("ChatGPT account {record_id} was not found.");
                 std::process::exit(1);
             }
-            Err(e) => {
-                eprintln!("Error logging out ChatGPT account {record_id}: {e}");
+            Err(err) => {
+                eprintln!("Error logging out ChatGPT account {record_id}: {err}");
                 std::process::exit(1);
             }
         }
@@ -457,8 +461,8 @@ pub async fn run_logout(
 
         let confirmed = match confirm("This will log out all ChatGPT accounts. Continue? [y/N]: ") {
             Ok(value) => value,
-            Err(e) => {
-                eprintln!("Error reading confirmation: {e}");
+            Err(err) => {
+                eprintln!("Error reading confirmation: {err}");
                 std::process::exit(1);
             }
         };
@@ -467,15 +471,14 @@ pub async fn run_logout(
             std::process::exit(1);
         }
 
-        let accounts =
+        let count =
             match list_oauth_accounts(&config.codex_home, config.cli_auth_credentials_store_mode) {
-                Ok(accounts) => accounts,
-                Err(e) => {
-                    eprintln!("Error listing ChatGPT accounts: {e}");
+                Ok(accounts) => accounts.len(),
+                Err(err) => {
+                    eprintln!("Error listing ChatGPT accounts: {err}");
                     std::process::exit(1);
                 }
             };
-        let count = accounts.len();
         match remove_all_oauth_accounts(&config.codex_home, config.cli_auth_credentials_store_mode)
         {
             Ok(true) => {
@@ -486,14 +489,14 @@ pub async fn run_logout(
                 eprintln!("No ChatGPT accounts stored.");
                 std::process::exit(0);
             }
-            Err(e) => {
-                eprintln!("Error logging out ChatGPT accounts: {e}");
+            Err(err) => {
+                eprintln!("Error logging out ChatGPT accounts: {err}");
                 std::process::exit(1);
             }
         }
     }
 
-    match logout(&config.codex_home, config.cli_auth_credentials_store_mode) {
+    match logout_with_revoke(&config.codex_home, config.cli_auth_credentials_store_mode).await {
         Ok(true) => {
             eprintln!("Successfully logged out");
             std::process::exit(0);

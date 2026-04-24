@@ -3,7 +3,7 @@ use std::path::Path;
 use anyhow::Result;
 use assert_cmd::Command;
 use base64::Engine;
-use codex_core::auth::AuthCredentialsStoreMode;
+use codex_config::types::AuthCredentialsStoreMode;
 use codex_login::auth::add_oauth_account;
 use codex_login::auth::list_oauth_accounts;
 use codex_login::auth::load_auth_dot_json;
@@ -52,15 +52,15 @@ fn login_accounts_lists_accounts() -> Result<()> {
         codex_home.path(),
         AuthCredentialsStoreMode::File,
         token_data_with_email("access-1", "refresh-1", "user1@example.com"),
-        None,
+        /*last_refresh*/ None,
         Some("Work".to_string()),
     )?;
     let record2 = add_oauth_account(
         codex_home.path(),
         AuthCredentialsStoreMode::File,
         token_data_with_email("access-2", "refresh-2", "user2@example.com"),
-        None,
-        None,
+        /*last_refresh*/ None,
+        /*label*/ None,
     )?;
 
     let mut cmd = codex_command(codex_home.path())?;
@@ -90,15 +90,15 @@ fn logout_account_removes_single_account_and_keeps_api_key() -> Result<()> {
         codex_home.path(),
         AuthCredentialsStoreMode::File,
         token_data_with_email("access-1", "refresh-1", "user1@example.com"),
-        None,
-        None,
+        /*last_refresh*/ None,
+        /*label*/ None,
     )?;
     let record2 = add_oauth_account(
         codex_home.path(),
         AuthCredentialsStoreMode::File,
         token_data_with_email("access-2", "refresh-2", "user2@example.com"),
-        None,
-        None,
+        /*last_refresh*/ None,
+        /*label*/ None,
     )?;
 
     let mut cmd = codex_command(codex_home.path())?;
@@ -129,8 +129,8 @@ fn logout_all_accounts_requires_tty() -> Result<()> {
         codex_home.path(),
         AuthCredentialsStoreMode::File,
         token_data_with_email("access-1", "refresh-1", "user1@example.com"),
-        None,
-        None,
+        /*last_refresh*/ None,
+        /*label*/ None,
     )?;
 
     let mut cmd = codex_command(codex_home.path())?;

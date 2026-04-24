@@ -1,6 +1,5 @@
 use chrono::DateTime;
 use chrono::Utc;
-use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -22,26 +21,13 @@ use uuid::Uuid;
 
 use crate::token_data::TokenData;
 use codex_app_server_protocol::AuthMode;
+use codex_config::types::AuthCredentialsStoreMode;
 use codex_keyring_store::DefaultKeyringStore;
 use codex_keyring_store::KeyringStore;
+use codex_protocol::account::PlanType as AccountPlanType;
 use once_cell::sync::Lazy;
 
-/// Determine where Codex should store CLI auth credentials.
-#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum AuthCredentialsStoreMode {
-    #[default]
-    /// Persist credentials in CODEX_HOME/auth.json.
-    File,
-    /// Persist credentials in the keyring. Fail if unavailable.
-    Keyring,
-    /// Use keyring when available; otherwise, fall back to a file in CODEX_HOME.
-    Auto,
-    /// Store credentials in memory only for the current process.
-    Ephemeral,
-}
-
-/// Expected legacy structure for $CODEX_HOME/auth.json.
+/// Expected structure for $CODEX_HOME/auth.json.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct AuthDotJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +41,20 @@ pub struct AuthDotJson {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<DateTime<Utc>>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_identity: Option<AgentIdentityAuthRecord>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentIdentityAuthRecord {
+    pub agent_runtime_id: String,
+    pub agent_private_key: String,
+    pub account_id: String,
+    pub chatgpt_user_id: String,
+    pub email: String,
+    pub plan_type: AccountPlanType,
+    pub chatgpt_account_is_fedramp: bool,
 }
 
 pub const AUTH_STORE_VERSION: u8 = 2;
@@ -72,6 +72,8 @@ pub(crate) struct AuthStore {
         skip_serializing_if = "Option::is_none"
     )]
     pub openai_api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_identity: Option<AgentIdentityAuthRecord>,
     #[serde(default)]
     pub providers: HashMap<String, AuthProviderEntry>,
 }
@@ -82,6 +84,7 @@ impl Default for AuthStore {
             version: AUTH_STORE_VERSION,
             auth_mode: None,
             openai_api_key: None,
+            agent_identity: None,
             providers: HashMap::new(),
         }
     }
@@ -183,6 +186,7 @@ pub(crate) fn auth_store_from_legacy(auth: AuthDotJson) -> AuthStore {
     let mut store = AuthStore {
         auth_mode: auth.auth_mode,
         openai_api_key: auth.openai_api_key,
+        agent_identity: auth.agent_identity,
         ..Default::default()
     };
 
@@ -225,8 +229,7 @@ pub(crate) fn auth_dot_json_from_store(
     namespace: &str,
 ) -> Option<AuthDotJson> {
     let namespace = normalize_oauth_namespace(namespace);
-    let provider = store.providers.get(provider_id);
-    let provider = match provider {
+    let provider = match store.providers.get(provider_id) {
         Some(AuthProviderEntry::Oauth(provider)) => Some(provider),
         _ => None,
     };
@@ -243,13 +246,19 @@ pub(crate) fn auth_dot_json_from_store(
             .find(|record| record.id == record_id && record.namespace == namespace)
     });
 
-    if store.openai_api_key.is_none() && record.is_none() && store.auth_mode.is_none() {
+    if store.openai_api_key.is_none()
+        && record.is_none()
+        && store.auth_mode.is_none()
+        && store.agent_identity.is_none()
+    {
         return None;
     }
 
     let auth_mode = store.auth_mode.or_else(|| {
         if store.openai_api_key.is_some() {
             Some(AuthMode::ApiKey)
+        } else if store.agent_identity.is_some() {
+            Some(AuthMode::AgentIdentity)
         } else if record.is_some() {
             Some(AuthMode::Chatgpt)
         } else {
@@ -262,6 +271,7 @@ pub(crate) fn auth_dot_json_from_store(
         openai_api_key: store.openai_api_key.clone(),
         tokens: record.map(|record| record.tokens.clone()),
         last_refresh: record.and_then(|record| record.last_refresh),
+        agent_identity: store.agent_identity.clone(),
     })
 }
 
@@ -294,7 +304,6 @@ impl FileAuthStorage {
         Self { codex_home }
     }
 
-    /// Attempt to read and parse the auth store in the given `CODEX_HOME` directory.
     pub(super) fn try_read_auth_store(&self, auth_file: &Path) -> std::io::Result<AuthStore> {
         let mut file = File::open(auth_file)?;
         let mut contents = String::new();
@@ -340,7 +349,6 @@ impl AuthStorageBackend for FileAuthStorage {
 
 const KEYRING_SERVICE: &str = "Codex Auth";
 
-// turns codex_home path into a stable, short key string
 fn compute_store_key(codex_home: &Path) -> std::io::Result<String> {
     let canonical = codex_home
         .canonicalize()
@@ -465,7 +473,6 @@ impl AuthStorageBackend for AutoAuthStorage {
     }
 }
 
-// A global in-memory store for mapping codex_home -> AuthStore.
 static EPHEMERAL_AUTH_STORE: Lazy<Mutex<HashMap<String, AuthStore>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
