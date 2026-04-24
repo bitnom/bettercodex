@@ -1759,6 +1759,7 @@ async fn websocket_harness_with_provider_options(
         false,
         runtime_metrics_enabled,
         None,
+        config.oauth_rotation.clone(),
     );
 
     WebsocketTestHarness {

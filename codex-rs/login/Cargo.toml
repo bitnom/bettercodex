@@ -37,6 +37,7 @@ tokio = { workspace = true, features = [
 tracing = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
+uuid = { workspace = true, features = ["serde", "v4"] }
 webbrowser = { workspace = true }
 
 [dev-dependencies]

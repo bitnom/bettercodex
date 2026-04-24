@@ -24,6 +24,7 @@ fn test_model_client(session_source: SessionSource) -> ModelClient {
         false,
         false,
         None,
+        crate::config::types::OAuthRotationConfig::default(),
     )
 }
 

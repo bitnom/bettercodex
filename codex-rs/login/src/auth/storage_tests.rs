@@ -9,6 +9,23 @@ use tempfile::tempdir;
 use codex_keyring_store::tests::MockKeyringStore;
 use keyring::Error as KeyringError;
 
+fn legacy_store(auth: AuthDotJson) -> AuthStore {
+    auth_store_from_legacy(auth)
+}
+
+fn legacy_auth_without_last_refresh(mut auth: AuthDotJson) -> AuthDotJson {
+    if auth.tokens.is_none() {
+        auth.last_refresh = None;
+    }
+    auth
+}
+
+fn load_legacy_auth(store: Option<AuthStore>) -> Option<AuthDotJson> {
+    store.and_then(|store| {
+        auth_dot_json_from_store(&store, DEFAULT_OAUTH_PROVIDER_ID, DEFAULT_OAUTH_NAMESPACE)
+    })
+}
+
 #[tokio::test]
 async fn file_storage_load_returns_auth_dot_json() -> anyhow::Result<()> {
     let codex_home = tempdir()?;
@@ -21,11 +38,14 @@ async fn file_storage_load_returns_auth_dot_json() -> anyhow::Result<()> {
     };
 
     storage
-        .save(&auth_dot_json)
+        .save(&legacy_store(auth_dot_json.clone()))
         .context("failed to save auth file")?;
 
-    let loaded = storage.load().context("failed to load auth file")?;
-    assert_eq!(Some(auth_dot_json), loaded);
+    let loaded = load_legacy_auth(storage.load().context("failed to load auth file")?);
+    assert_eq!(
+        Some(legacy_auth_without_last_refresh(auth_dot_json)),
+        loaded
+    );
     Ok(())
 }
 
@@ -42,13 +62,16 @@ async fn file_storage_save_persists_auth_dot_json() -> anyhow::Result<()> {
 
     let file = get_auth_file(codex_home.path());
     storage
-        .save(&auth_dot_json)
+        .save(&legacy_store(auth_dot_json.clone()))
         .context("failed to save auth file")?;
 
     let same_auth_dot_json = storage
-        .try_read_auth_json(&file)
+        .try_read_auth_store(&file)
         .context("failed to read auth file after save")?;
-    assert_eq!(auth_dot_json, same_auth_dot_json);
+    assert_eq!(
+        Some(legacy_auth_without_last_refresh(auth_dot_json)),
+        load_legacy_auth(Some(same_auth_dot_json))
+    );
     Ok(())
 }
 
@@ -62,7 +85,7 @@ fn file_storage_delete_removes_auth_file() -> anyhow::Result<()> {
         last_refresh: None,
     };
     let storage = create_auth_storage(dir.path().to_path_buf(), AuthCredentialsStoreMode::File);
-    storage.save(&auth_dot_json)?;
+    storage.save(&legacy_store(auth_dot_json))?;
     assert!(dir.path().join("auth.json").exists());
     let storage = FileAuthStorage::new(dir.path().to_path_buf());
     let removed = storage.delete()?;
@@ -85,9 +108,12 @@ fn ephemeral_storage_save_load_delete_is_in_memory_only() -> anyhow::Result<()> 
         last_refresh: Some(Utc::now()),
     };
 
-    storage.save(&auth_dot_json)?;
-    let loaded = storage.load()?;
-    assert_eq!(Some(auth_dot_json), loaded);
+    storage.save(&legacy_store(auth_dot_json.clone()))?;
+    let loaded = load_legacy_auth(storage.load()?);
+    assert_eq!(
+        Some(legacy_auth_without_last_refresh(auth_dot_json)),
+        loaded
+    );
 
     let removed = storage.delete()?;
     assert!(removed);
@@ -121,7 +147,7 @@ where
     F: FnOnce() -> std::io::Result<String>,
 {
     let key = compute_key()?;
-    let serialized = serde_json::to_string(auth)?;
+    let serialized = serde_json::to_string(&legacy_store(auth.clone()))?;
     mock_keyring.save(KEYRING_SERVICE, &key, &serialized)?;
     Ok(())
 }
@@ -135,8 +161,58 @@ fn assert_keyring_saved_auth_and_removed_fallback(
     let saved_value = mock_keyring
         .saved_value(key)
         .expect("keyring entry should exist");
-    let expected_serialized = serde_json::to_string(expected).expect("serialize expected auth");
-    assert_eq!(saved_value, expected_serialized);
+    let parsed_json: serde_json::Value =
+        serde_json::from_str(&saved_value).expect("keyring auth store should be valid JSON");
+    assert_eq!(
+        parsed_json
+            .get("auth_mode")
+            .and_then(serde_json::Value::as_str),
+        expected.auth_mode.map(|mode| match mode {
+            AuthMode::ApiKey => "apikey",
+            AuthMode::Chatgpt => "chatgpt",
+            AuthMode::ChatgptAuthTokens => "chatgpt_auth_tokens",
+        }),
+    );
+    assert_eq!(
+        parsed_json
+            .get("OPENAI_API_KEY")
+            .and_then(serde_json::Value::as_str),
+        expected.openai_api_key.as_deref(),
+    );
+    let record = parsed_json
+        .get("providers")
+        .and_then(|value| value.get(DEFAULT_OAUTH_PROVIDER_ID))
+        .and_then(|value| value.get("records"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|records| records.first());
+    match (&expected.tokens, record) {
+        (Some(tokens), Some(record)) => {
+            assert_eq!(
+                record
+                    .get("tokens")
+                    .and_then(|value| value.get("access_token"))
+                    .and_then(serde_json::Value::as_str),
+                Some(tokens.access_token.as_str()),
+            );
+            assert_eq!(
+                record
+                    .get("tokens")
+                    .and_then(|value| value.get("refresh_token"))
+                    .and_then(serde_json::Value::as_str),
+                Some(tokens.refresh_token.as_str()),
+            );
+            assert_eq!(
+                record
+                    .get("tokens")
+                    .and_then(|value| value.get("account_id"))
+                    .and_then(serde_json::Value::as_str),
+                tokens.account_id.as_deref(),
+            );
+        }
+        (None, None) => {}
+        (Some(_), None) => panic!("expected OAuth record in saved keyring auth"),
+        (None, Some(_)) => panic!("did not expect OAuth record in saved keyring auth"),
+    }
     let auth_file = get_auth_file(codex_home);
     assert!(
         !auth_file.exists(),
@@ -204,7 +280,7 @@ fn keyring_auth_storage_load_returns_deserialized_auth() -> anyhow::Result<()> {
         &expected,
     )?;
 
-    let loaded = storage.load()?;
+    let loaded = load_legacy_auth(storage.load()?);
     assert_eq!(Some(expected), loaded);
     Ok(())
 }
@@ -241,7 +317,7 @@ fn keyring_auth_storage_save_persists_and_removes_fallback_file() -> anyhow::Res
         last_refresh: Some(Utc::now()),
     };
 
-    storage.save(&auth)?;
+    storage.save(&legacy_store(auth.clone()))?;
 
     let key = compute_store_key(codex_home.path())?;
     assert_keyring_saved_auth_and_removed_fallback(&mock_keyring, &key, codex_home.path(), &auth);
@@ -291,9 +367,9 @@ fn auto_auth_storage_load_prefers_keyring_value() -> anyhow::Result<()> {
     )?;
 
     let file_auth = auth_with_prefix("file");
-    storage.file_storage.save(&file_auth)?;
+    storage.file_storage.save(&legacy_store(file_auth))?;
 
-    let loaded = storage.load()?;
+    let loaded = load_legacy_auth(storage.load()?);
     assert_eq!(loaded, Some(keyring_auth));
     Ok(())
 }
@@ -305,9 +381,9 @@ fn auto_auth_storage_load_uses_file_when_keyring_empty() -> anyhow::Result<()> {
     let storage = AutoAuthStorage::new(codex_home.path().to_path_buf(), Arc::new(mock_keyring));
 
     let expected = auth_with_prefix("file-only");
-    storage.file_storage.save(&expected)?;
+    storage.file_storage.save(&legacy_store(expected.clone()))?;
 
-    let loaded = storage.load()?;
+    let loaded = load_legacy_auth(storage.load()?);
     assert_eq!(loaded, Some(expected));
     Ok(())
 }
@@ -324,9 +400,9 @@ fn auto_auth_storage_load_falls_back_when_keyring_errors() -> anyhow::Result<()>
     mock_keyring.set_error(&key, KeyringError::Invalid("error".into(), "load".into()));
 
     let expected = auth_with_prefix("fallback");
-    storage.file_storage.save(&expected)?;
+    storage.file_storage.save(&legacy_store(expected.clone()))?;
 
-    let loaded = storage.load()?;
+    let loaded = load_legacy_auth(storage.load()?);
     assert_eq!(loaded, Some(expected));
     Ok(())
 }
@@ -342,10 +418,10 @@ fn auto_auth_storage_save_prefers_keyring() -> anyhow::Result<()> {
     let key = compute_store_key(codex_home.path())?;
 
     let stale = auth_with_prefix("stale");
-    storage.file_storage.save(&stale)?;
+    storage.file_storage.save(&legacy_store(stale))?;
 
     let expected = auth_with_prefix("to-save");
-    storage.save(&expected)?;
+    storage.save(&legacy_store(expected.clone()))?;
 
     assert_keyring_saved_auth_and_removed_fallback(
         &mock_keyring,
@@ -368,7 +444,7 @@ fn auto_auth_storage_save_falls_back_when_keyring_errors() -> anyhow::Result<()>
     mock_keyring.set_error(&key, KeyringError::Invalid("error".into(), "save".into()));
 
     let auth = auth_with_prefix("fallback");
-    storage.save(&auth)?;
+    storage.save(&legacy_store(auth.clone()))?;
 
     let auth_file = get_auth_file(codex_home.path());
     assert!(
@@ -377,9 +453,9 @@ fn auto_auth_storage_save_falls_back_when_keyring_errors() -> anyhow::Result<()>
     );
     let saved = storage
         .file_storage
-        .load()?
+        .load()
         .context("fallback auth should exist")?;
-    assert_eq!(saved, auth);
+    assert_eq!(load_legacy_auth(saved), Some(auth));
     assert!(
         mock_keyring.saved_value(&key).is_none(),
         "keyring should not contain value when save fails"

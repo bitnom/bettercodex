@@ -13,6 +13,7 @@ use crate::config::types::ModelAvailabilityNuxConfig;
 use crate::config::types::Notice;
 use crate::config::types::NotificationMethod;
 use crate::config::types::Notifications;
+use crate::config::types::OAuthRotationConfig;
 use crate::config::types::OtelConfig;
 use crate::config::types::OtelConfigToml;
 use crate::config::types::OtelExporterKind;
@@ -535,6 +536,9 @@ pub struct Config {
 
     /// When set, restricts the login mechanism users may use.
     pub forced_login_method: Option<ForcedLoginMethod>,
+
+    /// OAuth rotation settings for ChatGPT auth.
+    pub oauth_rotation: OAuthRotationConfig,
 
     /// Include the `apply_patch` tool for models that benefit from invoking
     /// file edits as a structured tool call. When unset, this falls back to the
@@ -1286,6 +1290,10 @@ pub struct ConfigToml {
     /// When set, restricts the login mechanism users may use.
     #[serde(default)]
     pub forced_login_method: Option<ForcedLoginMethod>,
+
+    /// OAuth rotation settings for ChatGPT auth.
+    #[serde(default)]
+    pub oauth_rotation: Option<OAuthRotationConfig>,
 
     /// Preferred backend for storing CLI auth credentials.
     /// file (default): Use a file in the Codex home directory.
@@ -2778,6 +2786,7 @@ impl Config {
             experimental_realtime_start_instructions: cfg.experimental_realtime_start_instructions,
             forced_chatgpt_workspace_id,
             forced_login_method,
+            oauth_rotation: cfg.oauth_rotation.unwrap_or_default(),
             include_apply_patch_tool: include_apply_patch_tool_flag,
             web_search_mode: constrained_web_search_mode.value,
             web_search_config,

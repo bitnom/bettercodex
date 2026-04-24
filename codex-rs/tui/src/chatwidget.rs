@@ -291,6 +291,9 @@ use self::skills::find_app_mentions;
 use self::skills::find_skill_mentions_with_tool_mentions;
 mod plugins;
 use self::plugins::PluginsCacheState;
+mod oauth_rotation;
+use self::oauth_rotation::ManualRotateOutcome;
+use self::oauth_rotation::manual_rotate_oauth_account;
 mod realtime;
 use self::realtime::RealtimeConversationUiState;
 use self::realtime::RenderedUserMessageEvent;
@@ -4678,6 +4681,22 @@ impl ChatWidget {
             SlashCommand::Plugins => {
                 self.add_plugins_output();
             }
+            SlashCommand::Rotate => match manual_rotate_oauth_account(
+                self.config.codex_home.as_path(),
+                self.config.cli_auth_credentials_store_mode,
+                self.auth_manager.as_ref(),
+            ) {
+                ManualRotateOutcome::Rotated { message } => {
+                    self.add_info_message(message, /*hint*/ None);
+                    self.prefetch_rate_limits();
+                }
+                ManualRotateOutcome::Info { message, hint } => {
+                    self.add_info_message(message, hint);
+                }
+                ManualRotateOutcome::Error(message) => {
+                    self.add_error_message(message);
+                }
+            },
             SlashCommand::Rollout => {
                 if let Some(path) = self.rollout_path() {
                     self.add_info_message(

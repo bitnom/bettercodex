@@ -1660,6 +1660,7 @@ dependencies = [
  "anyhow",
  "assert_cmd",
  "assert_matches",
+ "base64 0.22.1",
  "clap",
  "clap_complete",
  "codex-app-server",
@@ -1898,6 +1899,7 @@ dependencies = [
  "eventsource-stream",
  "futures",
  "http 1.4.0",
+ "httpdate",
  "iana-time-zone",
  "image",
  "indexmap 2.13.0",
@@ -2229,6 +2231,7 @@ dependencies = [
  "tracing",
  "url",
  "urlencoding",
+ "uuid",
  "webbrowser",
  "wiremock",
 ]

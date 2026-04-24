@@ -11,7 +11,9 @@ use codex_protocol::protocol::TokenUsage;
 use eventsource_stream::Eventsource;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use http::StatusCode;
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use std::io::BufRead;
 use std::path::Path;
@@ -105,7 +107,7 @@ pub fn spawn_response_stream(
     ResponseStream { rx_event }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[allow(dead_code)]
 struct Error {
     r#type: Option<String>,
@@ -279,6 +281,13 @@ pub fn process_responses_event(
                 {
                     if is_context_window_error(&error) {
                         response_error = ApiError::ContextWindowExceeded;
+                    } else if is_usage_limit_reached(&error) {
+                        response_error = ApiError::Transport(TransportError::Http {
+                            status: StatusCode::TOO_MANY_REQUESTS,
+                            url: None,
+                            headers: None,
+                            body: Some(serde_json::json!({ "error": error }).to_string()),
+                        });
                     } else if is_quota_exceeded_error(&error) {
                         response_error = ApiError::QuotaExceeded;
                     } else if is_usage_not_included(&error) {
@@ -465,6 +474,10 @@ fn is_context_window_error(error: &Error) -> bool {
 
 fn is_quota_exceeded_error(error: &Error) -> bool {
     error.code.as_deref() == Some("insufficient_quota")
+}
+
+fn is_usage_limit_reached(error: &Error) -> bool {
+    error.r#type.as_deref() == Some("usage_limit_reached")
 }
 
 fn is_usage_not_included(error: &Error) -> bool {
@@ -779,6 +792,27 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         assert_matches!(events[0], Err(ApiError::QuotaExceeded));
+    }
+
+    #[tokio::test]
+    async fn usage_limit_error_is_mapped_to_transport_429() {
+        let raw_error = r#"{"type":"response.failed","sequence_number":3,"response":{"id":"resp_usage_limit","object":"response","created_at":1759771626,"status":"failed","background":false,"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"pro","resets_at":1738888888},"incomplete_details":null}}"#;
+
+        let sse1 = format!("event: response.failed\ndata: {raw_error}\n\n");
+
+        let events = collect_events(&[sse1.as_bytes()]).await;
+
+        assert_eq!(events.len(), 1);
+
+        match &events[0] {
+            Err(ApiError::Transport(TransportError::Http { status, body, .. })) => {
+                assert_eq!(*status, StatusCode::TOO_MANY_REQUESTS);
+                let body = body.as_deref().expect("expected body");
+                assert!(body.contains("usage_limit_reached"));
+                assert!(body.contains("1738888888"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[tokio::test]

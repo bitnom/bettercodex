@@ -3,6 +3,7 @@ Start a fresh idea with /new; the previous session stays in history.
 Use /feedback to send logs to the maintainers when something looks off.
 Switch models or reasoning effort quickly with /model.
 Use /permissions to control when Codex asks for confirmation.
+Use /rotate to switch to the next stored ChatGPT OAuth account.
 Run /review to get a code review of your current changes.
 Use /skills to list available skills or ask Codex to use one.
 Use /status to see the current model, approvals, and token usage.

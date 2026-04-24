@@ -18,6 +18,7 @@ use crate::history_cell::UserHistoryCell;
 use crate::test_backend::VT100Backend;
 use crate::tui::FrameRequester;
 use assert_matches::assert_matches;
+use base64::Engine;
 use codex_core::CodexAuth;
 use codex_core::config::ApprovalsReviewer;
 use codex_core::config::Config;
@@ -36,6 +37,7 @@ use codex_core::config_loader::RequirementSource;
 use codex_core::models_manager::collaboration_mode_presets::CollaborationModesConfig;
 use codex_core::models_manager::manager::ModelsManager;
 use codex_core::skills::model::SkillMetadata;
+use codex_core::token_data::TokenData;
 use codex_features::FEATURES;
 use codex_features::Feature;
 use codex_otel::RuntimeMetricsSummary;
@@ -171,6 +173,44 @@ fn snapshot(percent: f64) -> RateLimitSnapshot {
         credits: None,
         plan_type: None,
     }
+}
+
+fn minimal_jwt(email: &str, account_id: &str) -> String {
+    #[derive(serde::Serialize)]
+    struct Header {
+        alg: &'static str,
+        typ: &'static str,
+    }
+
+    let header = Header {
+        alg: "none",
+        typ: "JWT",
+    };
+    let payload = serde_json::json!({
+        "email": email,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": account_id,
+            "chatgpt_user_id": format!("user-{account_id}"),
+        }
+    });
+    let b64 = |data: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data);
+    let header_b64 = b64(&serde_json::to_vec(&header).expect("serialize header"));
+    let payload_b64 = b64(&serde_json::to_vec(&payload).expect("serialize payload"));
+    let signature_b64 = b64(b"sig");
+    format!("{header_b64}.{payload_b64}.{signature_b64}")
+}
+
+fn oauth_token_data(email: &str, refresh: &str, account_id: &str) -> TokenData {
+    let mut tokens = CodexAuth::create_dummy_chatgpt_auth_for_testing()
+        .get_token_data()
+        .expect("dummy token data");
+    tokens.id_token.email = Some(email.to_string());
+    tokens.id_token.chatgpt_account_id = Some(account_id.to_string());
+    tokens.id_token.raw_jwt = minimal_jwt(email, account_id);
+    tokens.access_token = format!("access-{account_id}");
+    tokens.refresh_token = refresh.to_string();
+    tokens.account_id = Some(account_id.to_string());
+    tokens
 }
 
 #[tokio::test]
@@ -2006,6 +2046,31 @@ pub(crate) fn set_chatgpt_auth(chat: &mut ChatWidget) {
     chat.auth_manager = codex_core::test_support::auth_manager_from_auth(
         CodexAuth::create_dummy_chatgpt_auth_for_testing(),
     );
+    chat.models_manager = Arc::new(ModelsManager::new(
+        chat.config.codex_home.clone(),
+        chat.auth_manager.clone(),
+        None,
+        CollaborationModesConfig::default(),
+    ));
+}
+
+fn install_oauth_accounts(chat: &mut ChatWidget, specs: &[(&str, &str, &str, &str)]) {
+    for (label, email, refresh, account_id) in specs {
+        codex_core::auth::auth::add_oauth_account(
+            chat.config.codex_home.as_path(),
+            chat.config.cli_auth_credentials_store_mode,
+            oauth_token_data(email, refresh, account_id),
+            /*last_refresh*/ None,
+            Some((*label).to_string()),
+        )
+        .expect("add oauth account");
+    }
+
+    chat.auth_manager = Arc::new(codex_core::AuthManager::new(
+        chat.config.codex_home.clone(),
+        /*enable_codex_api_key_env*/ false,
+        chat.config.cli_auth_credentials_store_mode,
+    ));
     chat.models_manager = Arc::new(ModelsManager::new(
         chat.config.codex_home.clone(),
         chat.auth_manager.clone(),
@@ -6242,6 +6307,89 @@ async fn slash_rollout_handles_missing_path() {
     assert!(
         rendered.contains("not available"),
         "expected missing rollout path message: {rendered}"
+    );
+}
+
+#[tokio::test]
+async fn slash_rotate_switches_to_next_stored_oauth_account() {
+    let temp = tempdir().expect("tempdir");
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(None).await;
+    chat.config.codex_home = temp.path().to_path_buf();
+    install_oauth_accounts(
+        &mut chat,
+        &[
+            ("Beta", "beta@example.com", "refresh-beta", "account-beta"),
+            (
+                "Alpha",
+                "alpha@example.com",
+                "refresh-alpha",
+                "account-alpha",
+            ),
+        ],
+    );
+
+    let before = codex_core::auth::auth::list_oauth_accounts(
+        chat.config.codex_home.as_path(),
+        chat.config.cli_auth_credentials_store_mode,
+    )
+    .expect("list accounts before rotate");
+    let active_before = before
+        .iter()
+        .find(|account| account.active)
+        .expect("active account before rotate");
+    assert_eq!(active_before.label.as_deref(), Some("Alpha"));
+
+    chat.dispatch_command(SlashCommand::Rotate);
+
+    let cells = drain_insert_history(&mut rx);
+    assert_eq!(cells.len(), 1, "expected rotation info message");
+    let rendered = lines_to_single_string(&cells[0]);
+    assert!(
+        rendered.contains("Rotated ChatGPT account from Alpha to Beta."),
+        "expected successful rotate message, got {rendered:?}"
+    );
+
+    let after = codex_core::auth::auth::list_oauth_accounts(
+        chat.config.codex_home.as_path(),
+        chat.config.cli_auth_credentials_store_mode,
+    )
+    .expect("list accounts after rotate");
+    let active_after = after
+        .iter()
+        .find(|account| account.active)
+        .expect("active account after rotate");
+    assert_eq!(active_after.label.as_deref(), Some("Beta"));
+
+    let auth = chat.auth_manager.auth_cached().expect("cached auth");
+    assert_eq!(
+        auth.get_account_email().as_deref(),
+        Some("beta@example.com")
+    );
+}
+
+#[tokio::test]
+async fn slash_rotate_requires_multiple_stored_oauth_accounts() {
+    let temp = tempdir().expect("tempdir");
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(None).await;
+    chat.config.codex_home = temp.path().to_path_buf();
+    install_oauth_accounts(
+        &mut chat,
+        &[(
+            "Alpha",
+            "alpha@example.com",
+            "refresh-alpha",
+            "account-alpha",
+        )],
+    );
+
+    chat.dispatch_command(SlashCommand::Rotate);
+
+    let cells = drain_insert_history(&mut rx);
+    assert_eq!(cells.len(), 1, "expected one info message");
+    let rendered = lines_to_single_string(&cells[0]);
+    assert!(
+        rendered.contains("Add at least two stored ChatGPT accounts to use `/rotate`."),
+        "expected missing-account guidance, got {rendered:?}"
     );
 }
 

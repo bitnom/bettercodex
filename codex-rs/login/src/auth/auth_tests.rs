@@ -4,6 +4,7 @@ use crate::auth::storage::get_auth_file;
 use crate::token_data::IdTokenInfo;
 use crate::token_data::KnownPlan as InternalKnownPlan;
 use crate::token_data::PlanType as InternalPlanType;
+use crate::token_data::TokenData;
 use codex_protocol::account::PlanType as AccountPlanType;
 
 use base64::Engine;
@@ -13,6 +14,36 @@ use serde::Serialize;
 use serde_json::json;
 use std::sync::Arc;
 use tempfile::tempdir;
+
+fn token_data(access: &str, refresh: &str) -> TokenData {
+    let mut id_token = IdTokenInfo::default();
+    id_token.raw_jwt = minimal_jwt();
+    TokenData {
+        id_token,
+        access_token: access.to_string(),
+        refresh_token: refresh.to_string(),
+        account_id: None,
+    }
+}
+
+fn minimal_jwt() -> String {
+    #[derive(Serialize)]
+    struct Header {
+        alg: &'static str,
+        typ: &'static str,
+    }
+
+    let header = Header {
+        alg: "none",
+        typ: "JWT",
+    };
+    let payload = serde_json::json!({ "sub": "user-123" });
+    let b64 = |data: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data);
+    let header_b64 = b64(&serde_json::to_vec(&header).expect("serialize header"));
+    let payload_b64 = b64(&serde_json::to_vec(&payload).expect("serialize payload"));
+    let signature_b64 = b64(b"sig");
+    format!("{header_b64}.{payload_b64}.{signature_b64}")
+}
 
 #[tokio::test]
 async fn refresh_without_id_token() {
@@ -32,7 +63,9 @@ async fn refresh_without_id_token() {
         AuthCredentialsStoreMode::File,
     );
     let updated = super::persist_tokens(
+        codex_home.path(),
         &storage,
+        None,
         None,
         Some("new-access-token".to_string()),
         Some("new-refresh-token".to_string()),
@@ -68,9 +101,14 @@ fn login_with_api_key_overwrites_existing_auth_json() {
         .expect("login_with_api_key should succeed");
 
     let storage = FileAuthStorage::new(dir.path().to_path_buf());
-    let auth = storage
-        .try_read_auth_json(&auth_path)
-        .expect("auth.json should parse");
+    let auth = auth_dot_json_from_store(
+        &storage
+            .try_read_auth_store(&auth_path)
+            .expect("auth.json should parse"),
+        DEFAULT_OAUTH_PROVIDER_ID,
+        DEFAULT_OAUTH_NAMESPACE,
+    )
+    .expect("auth.json should contain auth");
     assert_eq!(auth.openai_api_key.as_deref(), Some("sk-new"));
     assert!(auth.tokens.is_none(), "tokens should be cleared");
 }
@@ -113,7 +151,7 @@ async fn pro_account_with_no_api_key_uses_chatgpt_auth() {
 
     assert_eq!(
         AuthDotJson {
-            auth_mode: None,
+            auth_mode: Some(ApiAuthMode::Chatgpt),
             openai_api_key: None,
             tokens: Some(TokenData {
                 id_token: IdTokenInfo {
@@ -453,4 +491,45 @@ fn missing_plan_type_maps_to_unknown() {
         .expect("auth available");
 
     pretty_assertions::assert_eq!(auth.account_plan_type(), Some(AccountPlanType::Unknown));
+}
+
+#[test]
+fn load_auth_skips_exhausted_active_oauth_record() {
+    let codex_home = tempdir().unwrap();
+
+    let record1 = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data("access-1", "refresh-1"),
+        None,
+        None,
+    )
+    .expect("add account 1");
+    add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data("access-2", "refresh-2"),
+        None,
+        None,
+    )
+    .expect("add account 2");
+
+    let manager = AuthManager::shared(
+        codex_home.path().to_path_buf(),
+        false,
+        AuthCredentialsStoreMode::File,
+    );
+    manager
+        .oauth_record_exhausted(
+            &record1,
+            reqwest::StatusCode::PAYMENT_REQUIRED.as_u16(),
+            Some(Utc::now() + chrono::Duration::minutes(10)),
+        )
+        .expect("set exhausted");
+
+    let auth = super::load_auth(codex_home.path(), false, AuthCredentialsStoreMode::File)
+        .expect("load auth")
+        .expect("auth available");
+
+    assert_eq!(auth.get_token().expect("token"), "access-2");
 }

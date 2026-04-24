@@ -24,11 +24,13 @@
 //! fails, normal stream retry/fallback logic handles recovery on the same turn.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use crate::api_bridge::CoreAuthProvider;
 use crate::api_bridge::auth_provider_from_auth;
@@ -36,6 +38,7 @@ use crate::api_bridge::map_api_error;
 use crate::auth::UnauthorizedRecovery;
 use crate::auth_env_telemetry::AuthEnvTelemetry;
 use crate::auth_env_telemetry::collect_auth_env_telemetry;
+use chrono::Utc;
 use codex_api::CompactClient as ApiCompactClient;
 use codex_api::CompactionInput as ApiCompactionInput;
 use codex_api::MemoriesClient as ApiMemoriesClient;
@@ -60,6 +63,8 @@ use codex_api::create_text_param_for_request;
 use codex_api::error::ApiError;
 use codex_api::requests::responses::Compression;
 use codex_api::response_create_client_metadata;
+use codex_login::DEFAULT_OAUTH_NAMESPACE;
+use codex_login::OAuthPoolRecord;
 use codex_otel::SessionTelemetry;
 use codex_otel::current_span_w3c_trace_context;
 
@@ -75,6 +80,7 @@ use codex_protocol::protocol::W3cTraceContext;
 use eventsource_stream::Event;
 use eventsource_stream::EventStreamError;
 use futures::StreamExt;
+use futures::stream;
 use http::HeaderMap as ApiHeaderMap;
 use http::HeaderValue;
 use http::StatusCode as HttpStatusCode;
@@ -97,8 +103,10 @@ use crate::auth::RefreshTokenError;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
+use crate::config::types::OAuthRotationConfig;
 use crate::default_client::build_reqwest_client;
 use crate::error::CodexErr;
+use crate::error::RefreshTokenFailedReason;
 use crate::error::Result;
 use crate::flags::CODEX_RS_SSE_FIXTURE;
 use crate::model_provider_info::ModelProviderInfo;
@@ -121,6 +129,10 @@ const RESPONSES_WEBSOCKETS_V2_BETA_HEADER_VALUE: &str = "responses_websockets=20
 const RESPONSES_ENDPOINT: &str = "/responses";
 const RESPONSES_COMPACT_ENDPOINT: &str = "/responses/compact";
 const MEMORIES_SUMMARIZE_ENDPOINT: &str = "/memories/trace_summarize";
+const DEFAULT_RATE_LIMIT_COOLDOWN_MS: u64 = 30_000;
+const DEFAULT_AUTH_FAILURE_COOLDOWN_MS: u64 = 5 * 60_000;
+const DEFAULT_PAYMENT_REQUIRED_COOLDOWN_MS: u64 = 60 * 60_000;
+const DEFAULT_NETWORK_RETRY_ATTEMPTS: u32 = 1;
 #[cfg(test)]
 pub(crate) const WEBSOCKET_CONNECT_TIMEOUT: Duration =
     Duration::from_millis(crate::model_provider_info::DEFAULT_WEBSOCKET_CONNECT_TIMEOUT_MS);
@@ -140,6 +152,7 @@ struct ModelClientState {
     enable_request_compression: bool,
     include_timing_metrics: bool,
     beta_features_header: Option<String>,
+    oauth_rotation: OAuthRotationConfig,
     disable_websockets: AtomicBool,
     cached_websocket_session: StdMutex<WebsocketSession>,
 }
@@ -260,6 +273,7 @@ impl ModelClient {
         enable_request_compression: bool,
         include_timing_metrics: bool,
         beta_features_header: Option<String>,
+        oauth_rotation: OAuthRotationConfig,
     ) -> Self {
         let codex_api_key_env_enabled = auth_manager
             .as_ref()
@@ -276,6 +290,7 @@ impl ModelClient {
                 enable_request_compression,
                 include_timing_metrics,
                 beta_features_header,
+                oauth_rotation,
                 disable_websockets: AtomicBool::new(false),
                 cached_websocket_session: StdMutex::new(WebsocketSession::default()),
             }),
@@ -332,6 +347,17 @@ impl ModelClient {
         activated
     }
 
+    async fn oauth_rotation_plan(&self) -> Option<OAuthRotationPlan> {
+        let auth_manager = self.state.auth_manager.clone()?;
+        OAuthRotationPlan::try_new(
+            auth_manager,
+            &self.state.provider,
+            &self.state.oauth_rotation,
+            DEFAULT_OAUTH_NAMESPACE,
+        )
+        .await
+    }
+
     /// Compacts the current conversation history using the Compact endpoint.
     ///
     /// This is a unary call (no streaming) that returns a new list of
@@ -350,22 +376,6 @@ impl ModelClient {
         if prompt.input.is_empty() {
             return Ok(Vec::new());
         }
-        let client_setup = self.current_client_setup().await?;
-        let transport = ReqwestTransport::new(build_reqwest_client());
-        let request_telemetry = Self::build_request_telemetry(
-            session_telemetry,
-            AuthRequestTelemetryContext::new(
-                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
-                &client_setup.api_auth,
-                PendingUnauthorizedRetry::default(),
-            ),
-            RequestRouteTelemetry::for_endpoint(RESPONSES_COMPACT_ENDPOINT),
-            self.state.auth_env_telemetry.clone(),
-        );
-        let client =
-            ApiCompactClient::new(transport, client_setup.api_provider, client_setup.api_auth)
-                .with_telemetry(Some(request_telemetry));
-
         let instructions = prompt.base_instructions.text.clone();
         let input = prompt.get_formatted_input();
         let tools = create_tools_json_for_responses_api(&prompt.tools)?;
@@ -391,11 +401,62 @@ impl ModelClient {
             reasoning,
             text,
         };
-
         let mut extra_headers = self.build_subagent_headers();
         extra_headers.extend(build_conversation_headers(Some(
             self.state.conversation_id.to_string(),
         )));
+
+        if let Some(rotation) = self.oauth_rotation_plan().await {
+            let request_telemetry = Self::build_request_telemetry(
+                session_telemetry,
+                AuthRequestTelemetryContext::new(
+                    Some(AuthMode::Chatgpt),
+                    &CoreAuthProvider::default(),
+                    PendingUnauthorizedRetry::default(),
+                ),
+                RequestRouteTelemetry::for_endpoint(RESPONSES_COMPACT_ENDPOINT),
+                self.state.auth_env_telemetry.clone(),
+            );
+            return rotation
+                .execute(|_record_id, auth| {
+                    let request_telemetry = Arc::clone(&request_telemetry);
+                    let payload = payload.clone();
+                    let extra_headers = extra_headers.clone();
+                    async move {
+                        let api_provider = self
+                            .state
+                            .provider
+                            .to_api_provider(Some(auth.auth_mode()))
+                            .map_err(|err| ApiError::Stream(err.to_string()))?;
+                        let api_auth =
+                            auth_provider_from_auth(Some(auth.clone()), &self.state.provider)
+                                .map_err(|err| ApiError::Stream(err.to_string()))?;
+                        let transport = ReqwestTransport::new(build_reqwest_client());
+                        let client = ApiCompactClient::new(transport, api_provider, api_auth)
+                            .with_telemetry(Some(request_telemetry));
+                        client.compact_input(&payload, extra_headers.clone()).await
+                    }
+                })
+                .await
+                .map_err(map_api_error);
+        }
+
+        let client_setup = self.current_client_setup().await?;
+        let transport = ReqwestTransport::new(build_reqwest_client());
+        let request_telemetry = Self::build_request_telemetry(
+            session_telemetry,
+            AuthRequestTelemetryContext::new(
+                client_setup.auth.as_ref().map(CodexAuth::auth_mode),
+                &client_setup.api_auth,
+                PendingUnauthorizedRetry::default(),
+            ),
+            RequestRouteTelemetry::for_endpoint(RESPONSES_COMPACT_ENDPOINT),
+            self.state.auth_env_telemetry.clone(),
+        );
+        let client =
+            ApiCompactClient::new(transport, client_setup.api_provider, client_setup.api_auth)
+                .with_telemetry(Some(request_telemetry));
+
         client
             .compact_input(&payload, extra_headers)
             .await
@@ -1016,6 +1077,61 @@ impl ModelClientSession {
             return Ok(stream);
         }
 
+        if let Some(rotation) = self.client.oauth_rotation_plan().await {
+            let request = self.build_responses_request(
+                &self
+                    .client
+                    .state
+                    .provider
+                    .to_api_provider(Some(AuthMode::Chatgpt))?,
+                prompt,
+                model_info,
+                effort,
+                summary,
+                service_tier,
+            )?;
+            let stream = rotation
+                .execute(|_record_id, auth| {
+                    let request = request.clone();
+                    async move {
+                        let api_provider = self
+                            .client
+                            .state
+                            .provider
+                            .to_api_provider(Some(auth.auth_mode()))
+                            .map_err(|err| ApiError::Stream(err.to_string()))?;
+                        let api_auth = auth_provider_from_auth(
+                            Some(auth.clone()),
+                            &self.client.state.provider,
+                        )
+                        .map_err(|err| ApiError::Stream(err.to_string()))?;
+                        let transport = ReqwestTransport::new(build_reqwest_client());
+                        let request_auth_context = AuthRequestTelemetryContext::new(
+                            Some(auth.auth_mode()),
+                            &api_auth,
+                            PendingUnauthorizedRetry::default(),
+                        );
+                        let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
+                            session_telemetry,
+                            request_auth_context,
+                            RequestRouteTelemetry::for_endpoint(RESPONSES_ENDPOINT),
+                            self.client.state.auth_env_telemetry.clone(),
+                        );
+                        let client = ApiResponsesClient::new(transport, api_provider, api_auth)
+                            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
+                        let compression = self.responses_request_compression(Some(&auth));
+                        let options =
+                            self.build_responses_options(turn_metadata_header, compression);
+                        let stream = client.stream_request(request.clone(), options).await?;
+                        stabilize_oauth_rotation_stream(stream).await
+                    }
+                })
+                .await
+                .map_err(map_api_error)?;
+            let (stream, _) = map_response_stream(stream, session_telemetry.clone());
+            return Ok(stream);
+        }
+
         let auth_manager = self.client.state.auth_manager.clone();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -1299,7 +1415,8 @@ impl ModelClientSession {
         let wire_api = self.client.state.provider.wire_api;
         match wire_api {
             WireApi::Responses => {
-                if self.client.responses_websocket_enabled() {
+                let oauth_rotation_active = self.client.oauth_rotation_plan().await.is_some();
+                if self.client.responses_websocket_enabled() && !oauth_rotation_active {
                     let request_trace = current_span_w3c_trace_context();
                     match self
                         .stream_responses_websocket(
@@ -1400,6 +1517,349 @@ fn build_responses_headers(
         headers.insert(X_CODEX_TURN_METADATA_HEADER, header_value.clone());
     }
     headers
+}
+
+#[derive(Clone, Debug)]
+struct OAuthRotationConfigResolved {
+    max_attempts: usize,
+    rate_limit_cooldown: Duration,
+    auth_failure_cooldown: Duration,
+    payment_required_cooldown: Duration,
+    network_retry_attempts: u32,
+}
+
+struct OAuthRotationPlan {
+    auth_manager: Arc<AuthManager>,
+    namespace: String,
+    candidates: Vec<String>,
+    record_by_id: HashMap<String, OAuthPoolRecord>,
+    config: OAuthRotationConfigResolved,
+}
+
+impl OAuthRotationPlan {
+    async fn try_new(
+        auth_manager: Arc<AuthManager>,
+        provider: &ModelProviderInfo,
+        config: &OAuthRotationConfig,
+        namespace: &str,
+    ) -> Option<Self> {
+        if !provider.is_openai() {
+            return None;
+        }
+        let auth = auth_manager.auth().await?;
+        if !auth.is_chatgpt_auth() {
+            return None;
+        }
+        let snapshot = auth_manager.oauth_snapshot(namespace).ok()?;
+        if snapshot.records.len() <= 1 {
+            return None;
+        }
+
+        let record_by_id: HashMap<_, _> = snapshot
+            .records
+            .into_iter()
+            .map(|record| (record.id.clone(), record))
+            .collect();
+        let candidates: Vec<String> = snapshot
+            .ordered_ids
+            .into_iter()
+            .filter(|id| record_by_id.contains_key(id))
+            .collect();
+        if candidates.len() <= 1 {
+            return None;
+        }
+
+        Some(Self {
+            auth_manager,
+            namespace: namespace.to_string(),
+            candidates: candidates.clone(),
+            record_by_id,
+            config: resolve_oauth_rotation_config(config, candidates.len()),
+        })
+    }
+
+    async fn execute<T, F, Fut>(&self, mut f: F) -> std::result::Result<T, ApiError>
+    where
+        F: FnMut(&str, CodexAuth) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, ApiError>>,
+    {
+        let mut seen = HashSet::new();
+        let mut last_error = None;
+        for record_id in self.candidates.iter().take(self.config.max_attempts) {
+            if !seen.insert(record_id.clone()) || !self.record_by_id.contains_key(record_id) {
+                continue;
+            }
+            let Some(auth) = self.auth_manager.auth_for_record(record_id) else {
+                continue;
+            };
+            match self.execute_for_record(record_id, auth, &mut f).await {
+                Ok(value) => {
+                    let _ = self.auth_manager.oauth_record_outcome(
+                        record_id, /*status_code*/ 200, /*ok*/ true,
+                        /*cooldown_until*/ None,
+                    );
+                    return Ok(value);
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    let _ = self
+                        .auth_manager
+                        .oauth_move_to_back(&self.namespace, record_id);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| ApiError::Stream("oauth rotation exhausted".to_string())))
+    }
+
+    async fn execute_for_record<T, F, Fut>(
+        &self,
+        record_id: &str,
+        auth: CodexAuth,
+        f: &mut F,
+    ) -> std::result::Result<T, ApiError>
+    where
+        F: FnMut(&str, CodexAuth) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, ApiError>>,
+    {
+        let mut network_attempts = 0;
+        loop {
+            match f(record_id, auth.clone()).await {
+                Ok(value) => return Ok(value),
+                Err(ApiError::Transport(TransportError::Http {
+                    status,
+                    headers,
+                    body,
+                    url,
+                })) if status == StatusCode::TOO_MANY_REQUESTS => {
+                    let cooldown = retry_after_from_headers(headers.as_ref())
+                        .unwrap_or(self.config.rate_limit_cooldown);
+                    let until = Utc::now()
+                        + chrono::Duration::from_std(cooldown)
+                            .unwrap_or_else(|_| chrono::Duration::seconds(30));
+                    let _ = self.auth_manager.oauth_record_outcome(
+                        record_id,
+                        status.as_u16(),
+                        /*ok*/ false,
+                        Some(until),
+                    );
+                    return Err(ApiError::Transport(TransportError::Http {
+                        status,
+                        headers,
+                        body,
+                        url,
+                    }));
+                }
+                Err(ApiError::Transport(TransportError::Http {
+                    status,
+                    headers,
+                    body,
+                    url,
+                })) if status == StatusCode::PAYMENT_REQUIRED => {
+                    let until = Utc::now()
+                        + chrono::Duration::from_std(self.config.payment_required_cooldown)
+                            .unwrap_or_else(|_| chrono::Duration::minutes(60));
+                    let _ = self.auth_manager.oauth_record_exhausted(
+                        record_id,
+                        status.as_u16(),
+                        Some(until),
+                    );
+                    return Err(ApiError::Transport(TransportError::Http {
+                        status,
+                        headers,
+                        body,
+                        url,
+                    }));
+                }
+                Err(ApiError::Transport(TransportError::Http {
+                    status,
+                    headers,
+                    body,
+                    url,
+                })) if is_auth_failure_status(status) => {
+                    match self.auth_manager.refresh_record(record_id).await {
+                        Ok(()) => {
+                            let Some(refreshed_auth) = self.auth_manager.auth_for_record(record_id)
+                            else {
+                                return Err(ApiError::Transport(TransportError::Http {
+                                    status,
+                                    headers,
+                                    body,
+                                    url,
+                                }));
+                            };
+                            return f(record_id, refreshed_auth).await;
+                        }
+                        Err(RefreshTokenError::Permanent(error)) => {
+                            let _ = match error.reason {
+                                RefreshTokenFailedReason::Expired
+                                | RefreshTokenFailedReason::Exhausted
+                                | RefreshTokenFailedReason::Revoked
+                                | RefreshTokenFailedReason::Other => self
+                                    .auth_manager
+                                    .oauth_record_requires_relogin(record_id, status.as_u16()),
+                            };
+                            return Err(ApiError::Transport(TransportError::Http {
+                                status,
+                                headers,
+                                body,
+                                url,
+                            }));
+                        }
+                        Err(RefreshTokenError::Transient(_)) => {
+                            let until = Utc::now()
+                                + chrono::Duration::from_std(self.config.auth_failure_cooldown)
+                                    .unwrap_or_else(|_| chrono::Duration::minutes(5));
+                            let _ = self.auth_manager.oauth_record_outcome(
+                                record_id,
+                                status.as_u16(),
+                                /*ok*/ false,
+                                Some(until),
+                            );
+                            return Err(ApiError::Transport(TransportError::Http {
+                                status,
+                                headers,
+                                body,
+                                url,
+                            }));
+                        }
+                    }
+                }
+                Err(ApiError::Transport(TransportError::Http {
+                    status,
+                    headers,
+                    body,
+                    url,
+                })) => {
+                    let _ = self.auth_manager.oauth_record_outcome(
+                        record_id,
+                        status.as_u16(),
+                        /*ok*/ false,
+                        /*cooldown_until*/ None,
+                    );
+                    return Err(ApiError::Transport(TransportError::Http {
+                        status,
+                        headers,
+                        body,
+                        url,
+                    }));
+                }
+                Err(ApiError::Transport(transport_error))
+                    if is_network_transport_error(&transport_error) =>
+                {
+                    let _ = self.auth_manager.oauth_record_outcome(
+                        record_id, /*status_code*/ 0, /*ok*/ false,
+                        /*cooldown_until*/ None,
+                    );
+                    network_attempts += 1;
+                    if network_attempts <= self.config.network_retry_attempts {
+                        continue;
+                    }
+                    return Err(ApiError::Transport(transport_error));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn resolve_oauth_rotation_config(
+    config: &OAuthRotationConfig,
+    candidate_count: usize,
+) -> OAuthRotationConfigResolved {
+    OAuthRotationConfigResolved {
+        max_attempts: config
+            .max_attempts
+            .map(|value| value as usize)
+            .unwrap_or(candidate_count)
+            .clamp(1, candidate_count.max(1)),
+        rate_limit_cooldown: Duration::from_millis(
+            config
+                .rate_limit_cooldown_ms
+                .unwrap_or(DEFAULT_RATE_LIMIT_COOLDOWN_MS),
+        ),
+        auth_failure_cooldown: Duration::from_millis(
+            config
+                .auth_failure_cooldown_ms
+                .unwrap_or(DEFAULT_AUTH_FAILURE_COOLDOWN_MS),
+        ),
+        payment_required_cooldown: Duration::from_millis(
+            config
+                .payment_required_cooldown_ms
+                .unwrap_or(DEFAULT_PAYMENT_REQUIRED_COOLDOWN_MS),
+        ),
+        network_retry_attempts: config
+            .network_retry_attempts
+            .unwrap_or(DEFAULT_NETWORK_RETRY_ATTEMPTS),
+    }
+}
+
+fn retry_after_from_headers(headers: Option<&ApiHeaderMap>) -> Option<Duration> {
+    let value = headers?.get("retry-after")?.to_str().ok()?;
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_after = httpdate::parse_http_date(value).ok()?;
+    retry_after.duration_since(SystemTime::now()).ok()
+}
+
+async fn stabilize_oauth_rotation_stream<S>(
+    mut stream: S,
+) -> std::result::Result<
+    std::pin::Pin<
+        Box<
+            dyn futures::Stream<
+                    Item = std::result::Result<codex_api::common::ResponseEvent, ApiError>,
+                > + Send,
+        >,
+    >,
+    ApiError,
+>
+where
+    S: futures::Stream<Item = std::result::Result<codex_api::common::ResponseEvent, ApiError>>
+        + Unpin
+        + Send
+        + 'static,
+{
+    let mut buffered_events = Vec::new();
+
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(event) if is_oauth_rotation_startup_event(&event) => {
+                buffered_events.push(Ok(event));
+            }
+            Ok(event) => {
+                let buffered_stream = stream::iter(buffered_events.into_iter().chain([Ok(event)]));
+                return Ok(Box::pin(buffered_stream.chain(stream)));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    Ok(Box::pin(stream::iter(buffered_events).chain(stream)))
+}
+
+fn is_oauth_rotation_startup_event(event: &codex_api::common::ResponseEvent) -> bool {
+    matches!(
+        event,
+        codex_api::common::ResponseEvent::Created
+            | codex_api::common::ResponseEvent::ServerModel(_)
+            | codex_api::common::ResponseEvent::ServerReasoningIncluded(_)
+            | codex_api::common::ResponseEvent::RateLimits(_)
+            | codex_api::common::ResponseEvent::ModelsEtag(_)
+            | codex_api::common::ResponseEvent::OutputItemAdded(_)
+            | codex_api::common::ResponseEvent::ReasoningSummaryPartAdded { .. }
+    )
+}
+
+fn is_network_transport_error(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Timeout | TransportError::Network(_) | TransportError::Build(_)
+    )
+}
+
+fn is_auth_failure_status(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
 }
 
 fn map_response_stream<S>(

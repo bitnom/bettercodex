@@ -93,6 +93,7 @@ mod model_switching;
 mod model_visible_layout;
 mod models_cache_ttl;
 mod models_etag_responses;
+mod oauth_rotation;
 mod otel;
 mod pending_input;
 mod permissions_messages;

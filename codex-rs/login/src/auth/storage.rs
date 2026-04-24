@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use tracing::warn;
+use uuid::Uuid;
 
 use crate::token_data::TokenData;
 use codex_app_server_protocol::AuthMode;
@@ -40,7 +41,7 @@ pub enum AuthCredentialsStoreMode {
     Ephemeral,
 }
 
-/// Expected structure for $CODEX_HOME/auth.json.
+/// Expected legacy structure for $CODEX_HOME/auth.json.
 #[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
 pub struct AuthDotJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -54,6 +55,214 @@ pub struct AuthDotJson {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_refresh: Option<DateTime<Utc>>,
+}
+
+pub const AUTH_STORE_VERSION: u8 = 2;
+pub const DEFAULT_OAUTH_PROVIDER_ID: &str = "openai";
+pub const DEFAULT_OAUTH_NAMESPACE: &str = "default";
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub(crate) struct AuthStore {
+    pub version: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<AuthMode>,
+    #[serde(
+        rename = "OPENAI_API_KEY",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub openai_api_key: Option<String>,
+    #[serde(default)]
+    pub providers: HashMap<String, AuthProviderEntry>,
+}
+
+impl Default for AuthStore {
+    fn default() -> Self {
+        Self {
+            version: AUTH_STORE_VERSION,
+            auth_mode: None,
+            openai_api_key: None,
+            providers: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(crate) enum AuthProviderEntry {
+    Oauth(OAuthProvider),
+    Api { key: String },
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub(crate) struct OAuthProvider {
+    #[serde(default)]
+    pub active: HashMap<String, String>,
+    #[serde(default)]
+    pub order: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub records: Vec<OAuthRecord>,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub(crate) struct OAuthRecord {
+    pub id: String,
+    #[serde(default = "default_oauth_namespace")]
+    pub namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub tokens: TokenData,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub health: OAuthHealth,
+}
+
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Default)]
+pub(crate) struct OAuthHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exhausted_until: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requires_relogin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub success_count: u64,
+    #[serde(default)]
+    pub failure_count: u64,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_oauth_namespace() -> String {
+    DEFAULT_OAUTH_NAMESPACE.to_string()
+}
+
+pub(crate) fn normalize_oauth_namespace(namespace: &str) -> String {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() {
+        DEFAULT_OAUTH_NAMESPACE.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn parse_auth_store(contents: &str) -> std::io::Result<AuthStore> {
+    let value: serde_json::Value = serde_json::from_str(contents)?;
+    let is_store = match value.get("version") {
+        Some(version) => version.as_u64().is_some(),
+        None => value.get("providers").is_some(),
+    };
+
+    if is_store {
+        let store: AuthStore = serde_json::from_value(value)
+            .map_err(|err| std::io::Error::other(format!("failed to parse auth store: {err}")))?;
+        if store.version != AUTH_STORE_VERSION {
+            return Err(std::io::Error::other(format!(
+                "unsupported auth store version {}",
+                store.version
+            )));
+        }
+        return Ok(store);
+    }
+
+    let legacy: AuthDotJson = serde_json::from_value(value).map_err(std::io::Error::other)?;
+    Ok(auth_store_from_legacy(legacy))
+}
+
+pub(crate) fn auth_store_from_legacy(auth: AuthDotJson) -> AuthStore {
+    let mut store = AuthStore {
+        auth_mode: auth.auth_mode,
+        openai_api_key: auth.openai_api_key,
+        ..Default::default()
+    };
+
+    if let Some(tokens) = auth.tokens {
+        let record_id = Uuid::new_v4().to_string();
+        let now = auth.last_refresh.unwrap_or_else(Utc::now);
+        let record = OAuthRecord {
+            id: record_id.clone(),
+            namespace: DEFAULT_OAUTH_NAMESPACE.to_string(),
+            label: tokens.id_token.email.clone(),
+            tokens,
+            last_refresh: auth.last_refresh,
+            created_at: now,
+            updated_at: now,
+            health: OAuthHealth::default(),
+        };
+        let mut provider = OAuthProvider {
+            active: HashMap::new(),
+            order: HashMap::new(),
+            records: vec![record],
+        };
+        provider
+            .active
+            .insert(DEFAULT_OAUTH_NAMESPACE.to_string(), record_id.clone());
+        provider
+            .order
+            .insert(DEFAULT_OAUTH_NAMESPACE.to_string(), vec![record_id]);
+        store.providers.insert(
+            DEFAULT_OAUTH_PROVIDER_ID.to_string(),
+            AuthProviderEntry::Oauth(provider),
+        );
+    }
+
+    store
+}
+
+pub(crate) fn auth_dot_json_from_store(
+    store: &AuthStore,
+    provider_id: &str,
+    namespace: &str,
+) -> Option<AuthDotJson> {
+    let namespace = normalize_oauth_namespace(namespace);
+    let provider = store.providers.get(provider_id);
+    let provider = match provider {
+        Some(AuthProviderEntry::Oauth(provider)) => Some(provider),
+        _ => None,
+    };
+    let record = provider.and_then(|provider| {
+        let record_id = provider.active.get(&namespace).cloned().or_else(|| {
+            provider
+                .order
+                .get(&namespace)
+                .and_then(|order| order.first().cloned())
+        })?;
+        provider
+            .records
+            .iter()
+            .find(|record| record.id == record_id && record.namespace == namespace)
+    });
+
+    if store.openai_api_key.is_none() && record.is_none() && store.auth_mode.is_none() {
+        return None;
+    }
+
+    let auth_mode = store.auth_mode.or_else(|| {
+        if store.openai_api_key.is_some() {
+            Some(AuthMode::ApiKey)
+        } else if record.is_some() {
+            Some(AuthMode::Chatgpt)
+        } else {
+            None
+        }
+    });
+
+    Some(AuthDotJson {
+        auth_mode,
+        openai_api_key: store.openai_api_key.clone(),
+        tokens: record.map(|record| record.tokens.clone()),
+        last_refresh: record.and_then(|record| record.last_refresh),
+    })
 }
 
 pub(super) fn get_auth_file(codex_home: &Path) -> PathBuf {
@@ -70,8 +279,8 @@ pub(super) fn delete_file_if_exists(codex_home: &Path) -> std::io::Result<bool> 
 }
 
 pub(super) trait AuthStorageBackend: Debug + Send + Sync {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>>;
-    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()>;
+    fn load(&self) -> std::io::Result<Option<AuthStore>>;
+    fn save(&self, auth: &AuthStore) -> std::io::Result<()>;
     fn delete(&self) -> std::io::Result<bool>;
 }
 
@@ -85,36 +294,33 @@ impl FileAuthStorage {
         Self { codex_home }
     }
 
-    /// Attempt to read and parse the `auth.json` file in the given `CODEX_HOME` directory.
-    /// Returns the full AuthDotJson structure.
-    pub(super) fn try_read_auth_json(&self, auth_file: &Path) -> std::io::Result<AuthDotJson> {
+    /// Attempt to read and parse the auth store in the given `CODEX_HOME` directory.
+    pub(super) fn try_read_auth_store(&self, auth_file: &Path) -> std::io::Result<AuthStore> {
         let mut file = File::open(auth_file)?;
         let mut contents = String::new();
         file.read_to_string(&mut contents)?;
-        let auth_dot_json: AuthDotJson = serde_json::from_str(&contents)?;
-
-        Ok(auth_dot_json)
+        parse_auth_store(&contents)
     }
 }
 
 impl AuthStorageBackend for FileAuthStorage {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+    fn load(&self) -> std::io::Result<Option<AuthStore>> {
         let auth_file = get_auth_file(&self.codex_home);
-        let auth_dot_json = match self.try_read_auth_json(&auth_file) {
-            Ok(auth) => auth,
+        let store = match self.try_read_auth_store(&auth_file) {
+            Ok(store) => store,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(err),
         };
-        Ok(Some(auth_dot_json))
+        Ok(Some(store))
     }
 
-    fn save(&self, auth_dot_json: &AuthDotJson) -> std::io::Result<()> {
+    fn save(&self, auth_store: &AuthStore) -> std::io::Result<()> {
         let auth_file = get_auth_file(&self.codex_home);
 
         if let Some(parent) = auth_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let json_data = serde_json::to_string_pretty(auth_dot_json)?;
+        let json_data = serde_json::to_string_pretty(auth_store)?;
         let mut options = OpenOptions::new();
         options.truncate(true).write(true).create(true);
         #[cfg(unix)]
@@ -162,13 +368,9 @@ impl KeyringAuthStorage {
         }
     }
 
-    fn load_from_keyring(&self, key: &str) -> std::io::Result<Option<AuthDotJson>> {
+    fn load_from_keyring(&self, key: &str) -> std::io::Result<Option<AuthStore>> {
         match self.keyring_store.load(KEYRING_SERVICE, key) {
-            Ok(Some(serialized)) => serde_json::from_str(&serialized).map(Some).map_err(|err| {
-                std::io::Error::other(format!(
-                    "failed to deserialize CLI auth from keyring: {err}"
-                ))
-            }),
+            Ok(Some(serialized)) => parse_auth_store(&serialized).map(Some),
             Ok(None) => Ok(None),
             Err(error) => Err(std::io::Error::other(format!(
                 "failed to load CLI auth from keyring: {}",
@@ -193,14 +395,13 @@ impl KeyringAuthStorage {
 }
 
 impl AuthStorageBackend for KeyringAuthStorage {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+    fn load(&self) -> std::io::Result<Option<AuthStore>> {
         let key = compute_store_key(&self.codex_home)?;
         self.load_from_keyring(&key)
     }
 
-    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+    fn save(&self, auth: &AuthStore) -> std::io::Result<()> {
         let key = compute_store_key(&self.codex_home)?;
-        // Simpler error mapping per style: prefer method reference over closure
         let serialized = serde_json::to_string(auth).map_err(std::io::Error::other)?;
         self.save_to_keyring(&key, &serialized)?;
         if let Err(err) = delete_file_if_exists(&self.codex_home) {
@@ -238,7 +439,7 @@ impl AutoAuthStorage {
 }
 
 impl AuthStorageBackend for AutoAuthStorage {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+    fn load(&self) -> std::io::Result<Option<AuthStore>> {
         match self.keyring_storage.load() {
             Ok(Some(auth)) => Ok(Some(auth)),
             Ok(None) => self.file_storage.load(),
@@ -249,7 +450,7 @@ impl AuthStorageBackend for AutoAuthStorage {
         }
     }
 
-    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+    fn save(&self, auth: &AuthStore) -> std::io::Result<()> {
         match self.keyring_storage.save(auth) {
             Ok(()) => Ok(()),
             Err(err) => {
@@ -260,13 +461,12 @@ impl AuthStorageBackend for AutoAuthStorage {
     }
 
     fn delete(&self) -> std::io::Result<bool> {
-        // Keyring storage will delete from disk as well
         self.keyring_storage.delete()
     }
 }
 
-// A global in-memory store for mapping codex_home -> AuthDotJson.
-static EPHEMERAL_AUTH_STORE: Lazy<Mutex<HashMap<String, AuthDotJson>>> =
+// A global in-memory store for mapping codex_home -> AuthStore.
+static EPHEMERAL_AUTH_STORE: Lazy<Mutex<HashMap<String, AuthStore>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Clone, Debug)]
@@ -281,7 +481,7 @@ impl EphemeralAuthStorage {
 
     fn with_store<F, T>(&self, action: F) -> std::io::Result<T>
     where
-        F: FnOnce(&mut HashMap<String, AuthDotJson>, String) -> std::io::Result<T>,
+        F: FnOnce(&mut HashMap<String, AuthStore>, String) -> std::io::Result<T>,
     {
         let key = compute_store_key(&self.codex_home)?;
         let mut store = EPHEMERAL_AUTH_STORE
@@ -292,11 +492,11 @@ impl EphemeralAuthStorage {
 }
 
 impl AuthStorageBackend for EphemeralAuthStorage {
-    fn load(&self) -> std::io::Result<Option<AuthDotJson>> {
+    fn load(&self) -> std::io::Result<Option<AuthStore>> {
         self.with_store(|store, key| Ok(store.get(&key).cloned()))
     }
 
-    fn save(&self, auth: &AuthDotJson) -> std::io::Result<()> {
+    fn save(&self, auth: &AuthStore) -> std::io::Result<()> {
         self.with_store(|store, key| {
             store.insert(key, auth.clone());
             Ok(())

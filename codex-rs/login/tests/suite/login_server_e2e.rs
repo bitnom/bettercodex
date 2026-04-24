@@ -9,6 +9,7 @@ use anyhow::Result;
 use base64::Engine;
 use codex_login::ServerOptions;
 use codex_login::auth::AuthCredentialsStoreMode;
+use codex_login::auth::load_auth_dot_json;
 use codex_login::run_login_server;
 use core_test_support::skip_if_no_network;
 use tempfile::tempdir;
@@ -78,6 +79,33 @@ fn start_mock_issuer(chatgpt_account_id: &str) -> (SocketAddr, thread::JoinHandl
     (addr, handle)
 }
 
+fn fake_id_token(chatgpt_account_id: &str) -> String {
+    #[derive(serde::Serialize)]
+    struct Header {
+        alg: &'static str,
+        typ: &'static str,
+    }
+
+    let header = Header {
+        alg: "none",
+        typ: "JWT",
+    };
+    let payload = serde_json::json!({
+        "email": "stale@example.com",
+        "https://api.openai.com/auth": {
+            "chatgpt_plan_type": "pro",
+            "chatgpt_account_id": chatgpt_account_id,
+        }
+    });
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    format!(
+        "{}.{}.{}",
+        b64(&serde_json::to_vec(&header).expect("serialize header")),
+        b64(&serde_json::to_vec(&payload).expect("serialize payload")),
+        b64(b"sig")
+    )
+}
+
 #[tokio::test]
 async fn end_to_end_login_flow_persists_auth_json() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -93,7 +121,7 @@ async fn end_to_end_login_flow_persists_auth_json() -> Result<()> {
     let stale_auth = serde_json::json!({
         "OPENAI_API_KEY": "sk-stale",
         "tokens": {
-            "id_token": "stale.header.payload",
+            "id_token": fake_id_token(chatgpt_account_id),
             "access_token": "stale-access",
             "refresh_token": "stale-refresh",
             "account_id": "stale-acc"
@@ -140,16 +168,16 @@ async fn end_to_end_login_flow_persists_auth_json() -> Result<()> {
     server.block_until_done().await?;
 
     // Validate auth.json
-    let auth_path = codex_home.join("auth.json");
-    let data = std::fs::read_to_string(&auth_path)?;
-    let json: serde_json::Value = serde_json::from_str(&data)?;
+    let auth = load_auth_dot_json(&codex_home, AuthCredentialsStoreMode::File)?
+        .expect("auth.json should be written");
     // The following assert is here because of the old oauth flow that exchanges tokens for an
     // API key. See obtain_api_key in server.rs for details. Once we remove this old mechanism
     // from the code, this test should be updated to expect that the API key is no longer present.
-    assert_eq!(json["OPENAI_API_KEY"], "access-123");
-    assert_eq!(json["tokens"]["access_token"], "access-123");
-    assert_eq!(json["tokens"]["refresh_token"], "refresh-123");
-    assert_eq!(json["tokens"]["account_id"], chatgpt_account_id);
+    assert_eq!(auth.openai_api_key.as_deref(), Some("access-123"));
+    let tokens = auth.tokens.expect("tokens should be present");
+    assert_eq!(tokens.access_token, "access-123");
+    assert_eq!(tokens.refresh_token, "refresh-123");
+    assert_eq!(tokens.account_id.as_deref(), Some(chatgpt_account_id));
 
     // Stop mock issuer
     drop(issuer_handle);

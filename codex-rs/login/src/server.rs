@@ -24,8 +24,8 @@ use std::thread;
 use std::time::Duration;
 
 use crate::auth::AuthCredentialsStoreMode;
-use crate::auth::AuthDotJson;
-use crate::auth::save_auth;
+use crate::auth::add_oauth_account;
+use crate::auth::set_openai_api_key;
 use crate::default_client::originator;
 use crate::pkce::PkceCodes;
 use crate::pkce::generate_pkce;
@@ -33,7 +33,6 @@ use crate::token_data::TokenData;
 use crate::token_data::parse_chatgpt_jwt_claims;
 use base64::Engine;
 use chrono::Utc;
-use codex_app_server_protocol::AuthMode;
 use codex_client::build_reqwest_client_with_custom_ca;
 use rand::RngCore;
 use serde_json::Value as JsonValue;
@@ -770,13 +769,15 @@ pub(crate) async fn persist_tokens_async(
         {
             tokens.account_id = Some(acc.to_string());
         }
-        let auth = AuthDotJson {
-            auth_mode: Some(AuthMode::Chatgpt),
-            openai_api_key: api_key,
-            tokens: Some(tokens),
-            last_refresh: Some(Utc::now()),
-        };
-        save_auth(&codex_home, &auth, auth_credentials_store_mode)
+        let last_refresh = Some(Utc::now());
+        add_oauth_account(
+            &codex_home,
+            auth_credentials_store_mode,
+            tokens,
+            last_refresh,
+            /*label*/ None,
+        )?;
+        set_openai_api_key(&codex_home, auth_credentials_store_mode, api_key)
     })
     .await
     .map_err(|e| io::Error::other(format!("persist task failed: {e}")))?
