@@ -24,6 +24,8 @@ use codex_app_server_protocol::AuthMode;
 use codex_app_server_protocol::AuthMode as ApiAuthMode;
 use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::ModelProviderAuthInfo;
+use codex_protocol::protocol::RateLimitSnapshot;
+use codex_protocol::protocol::RateLimitWindow;
 
 use super::external_bearer::BearerTokenRefresher;
 use super::revoke::revoke_auth_tokens;
@@ -464,6 +466,10 @@ fn record_account_id(record: &OAuthRecord) -> Option<&str> {
         .account_id
         .as_deref()
         .or(record.tokens.id_token.chatgpt_account_id.as_deref())
+}
+
+fn record_user_id(record: &OAuthRecord) -> Option<&str> {
+    record.tokens.id_token.chatgpt_user_id.as_deref()
 }
 
 fn record_email(record: &OAuthRecord) -> Option<&str> {
@@ -991,12 +997,52 @@ impl OAuthRotationSummary {
 #[derive(Debug, Clone)]
 pub struct OAuthPoolRecord {
     pub id: String,
+    pub health: OAuthHealthSummary,
 }
 
 #[derive(Debug, Clone)]
 pub struct OAuthPoolSnapshot {
     pub records: Vec<OAuthPoolRecord>,
     pub ordered_ids: Vec<String>,
+}
+
+impl OAuthHealthSummary {
+    pub fn is_available(&self, now: DateTime<Utc>) -> bool {
+        !self.requires_relogin
+            && self.exhausted_until.is_none_or(|until| until <= now)
+            && self.cooldown_until.is_none_or(|until| until <= now)
+    }
+}
+
+fn oauth_health_summary(health: &OAuthHealth) -> OAuthHealthSummary {
+    OAuthHealthSummary {
+        cooldown_until: health.cooldown_until,
+        exhausted_until: health.exhausted_until,
+        requires_relogin: health.requires_relogin,
+        last_status_code: health.last_status_code,
+        last_error_at: health.last_error_at,
+        success_count: health.success_count,
+        failure_count: health.failure_count,
+    }
+}
+
+fn oauth_rate_limit_cooldown_until(
+    snapshot: &RateLimitSnapshot,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    rate_limit_windows(snapshot)
+        .filter(|window| window.used_percent >= 99.5)
+        .filter_map(|window| future_reset_at(window, now))
+        .max()
+}
+
+fn rate_limit_windows(snapshot: &RateLimitSnapshot) -> impl Iterator<Item = &RateLimitWindow> {
+    snapshot.primary.iter().chain(snapshot.secondary.iter())
+}
+
+fn future_reset_at(window: &RateLimitWindow, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let reset = DateTime::from_timestamp(window.resets_at?, 0)?;
+    (reset > now).then_some(reset)
 }
 
 pub fn add_oauth_account(
@@ -1016,6 +1062,7 @@ pub fn add_oauth_account(
             tokens.account_id = tokens.id_token.chatgpt_account_id.clone();
         }
         let account_id = tokens.account_id.as_deref();
+        let user_id = tokens.id_token.chatgpt_user_id.as_deref();
         let email = tokens.id_token.email.as_deref();
 
         let existing_id = provider
@@ -1027,9 +1074,11 @@ pub fn add_oauth_account(
             .map(|record| record.id.clone());
         let existing_id = existing_id
             .or_else(|| {
-                account_id.and_then(|id| {
+                user_id.and_then(|id| {
                     unique_record_match(provider, &namespace, |record| {
-                        record_account_id(record) == Some(id)
+                        record_user_id(record) == Some(id)
+                            && account_id
+                                .is_none_or(|value| record_account_id(record) == Some(value))
                     })
                 })
             })
@@ -1037,18 +1086,26 @@ pub fn add_oauth_account(
                 email.and_then(|value| {
                     unique_record_match(provider, &namespace, |record| {
                         record_email(record) == Some(value)
+                            && account_id.is_none_or(|id| record_account_id(record) == Some(id))
                     })
                 })
             });
 
         let record_id = if let Some(existing_id) = existing_id {
             if let Some(record) = find_record_mut(provider, &existing_id) {
+                let previous_email = record.tokens.id_token.email.clone();
                 record.tokens = tokens;
                 record.last_refresh = last_refresh.or(Some(now));
                 record.updated_at = now;
                 record.health.requires_relogin = false;
-                if label.is_some() {
+                if label.is_some()
+                    || record.label.is_none()
+                    || record.label.as_ref() == previous_email.as_ref()
+                {
                     record.label = label;
+                    if record.label.is_none() {
+                        record.label = record.tokens.id_token.email.clone();
+                    }
                 }
             }
             existing_id
@@ -1098,15 +1155,7 @@ pub fn list_oauth_accounts(
     let mut out = Vec::new();
     for id in ordered {
         if let Some(record) = find_record(provider, &id) {
-            let health = OAuthHealthSummary {
-                cooldown_until: record.health.cooldown_until,
-                exhausted_until: record.health.exhausted_until,
-                requires_relogin: record.health.requires_relogin,
-                last_status_code: record.health.last_status_code,
-                last_error_at: record.health.last_error_at,
-                success_count: record.health.success_count,
-                failure_count: record.health.failure_count,
-            };
+            let health = oauth_health_summary(&record.health);
             out.push(OAuthAccountSummary {
                 record_id: record.id.clone(),
                 namespace: record.namespace.clone(),
@@ -2184,6 +2233,7 @@ impl AuthManager {
             .filter(|record| record.namespace == namespace)
             .map(|record| OAuthPoolRecord {
                 id: record.id.clone(),
+                health: oauth_health_summary(&record.health),
             })
             .collect();
         Ok(OAuthPoolSnapshot {
@@ -2328,6 +2378,37 @@ impl AuthManager {
             record.updated_at = now;
             Ok(true)
         })
+    }
+
+    pub fn oauth_record_rate_limit_status(
+        &self,
+        record_id: &str,
+        snapshot: &RateLimitSnapshot,
+    ) -> std::io::Result<()> {
+        let storage = self.auth_storage();
+        let result = update_auth_store_best_effort(&self.codex_home, &storage, |store| {
+            let provider = match store.providers.get_mut(DEFAULT_OAUTH_PROVIDER_ID) {
+                Some(AuthProviderEntry::Oauth(provider)) => provider,
+                _ => return Ok(false),
+            };
+            let record = match find_record_mut(provider, record_id) {
+                Some(record) => record,
+                None => return Ok(false),
+            };
+            let now = Utc::now();
+            let cooldown_until = oauth_rate_limit_cooldown_until(snapshot, now);
+            record.health.cooldown_until = cooldown_until;
+            if cooldown_until.is_some() {
+                record.health.last_status_code = Some(StatusCode::TOO_MANY_REQUESTS.as_u16());
+                record.health.last_error_at = Some(now);
+            }
+            record.updated_at = now;
+            Ok(true)
+        });
+        if result.is_ok() {
+            let _ = self.reload();
+        }
+        result
     }
 
     pub fn oauth_record_requires_relogin(

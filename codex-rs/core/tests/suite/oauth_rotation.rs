@@ -364,6 +364,81 @@ async fn rotates_on_429_and_uses_next_account() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oauth_rotation_skips_accounts_on_cooldown() {
+    let server = MockServer::start().await;
+
+    let cooled_access = "access-cooled";
+    let limited_access = "access-limited";
+    let ready_access = "access-ready";
+
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", format!("Bearer {cooled_access}")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", format!("Bearer {limited_access}")))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .and(header("authorization", format!("Bearer {ready_access}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(sse_completed("resp-ready"), "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let codex_home = TempDir::new().expect("temp dir");
+    let cooled_record = add_test_oauth_account(
+        &codex_home,
+        token_data(cooled_access, "refresh-cooled"),
+        "add cooled account",
+    );
+    let _limited_record = add_test_oauth_account(
+        &codex_home,
+        token_data(limited_access, "refresh-limited"),
+        "add limited account",
+    );
+    let _ready_record = add_test_oauth_account(
+        &codex_home,
+        token_data(ready_access, "refresh-ready"),
+        "add ready account",
+    );
+
+    let auth_manager = AuthManager::shared(
+        codex_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
+    );
+    auth_manager
+        .oauth_record_outcome(
+            &cooled_record,
+            /*status_code*/ 429,
+            /*ok*/ false,
+            Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        )
+        .expect("mark cooled account");
+
+    let provider = openai_provider(&server);
+    let mut harness = build_client_session(&codex_home, provider, Arc::clone(&auth_manager)).await;
+
+    let prompt = sample_prompt();
+    let stream = stream_prompt(&mut harness, &prompt).await.expect("stream");
+    drain_stream(stream).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial(auth_refresh)]
 async fn refreshes_on_401_and_reuses_same_account() {
     let server = MockServer::start().await;

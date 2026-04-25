@@ -72,7 +72,12 @@ fn login_accounts_lists_accounts() -> Result<()> {
     assert!(stderr.contains(&record2));
     assert!(stderr.contains("Work"));
     assert!(stderr.contains("user2@example.com"));
-    assert!(stderr.contains(&format!("* user2@example.com  id={record2}")));
+    assert!(stderr.contains("* user2@example.com\n"));
+    assert!(stderr.contains(&format!("  ID:           {record2}")));
+    assert!(stderr.contains("  Email:        user2@example.com"));
+    assert!(stderr.contains("  Account:      -"));
+    assert!(stderr.contains("  Last refresh: "));
+    assert!(stderr.contains("  Cooldown:     none"));
 
     Ok(())
 }

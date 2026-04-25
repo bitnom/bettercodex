@@ -1719,6 +1719,7 @@ impl OAuthRotationPlan {
             return None;
         }
 
+        let now = Utc::now();
         let record_by_id: HashMap<_, _> = snapshot
             .records
             .into_iter()
@@ -1727,7 +1728,11 @@ impl OAuthRotationPlan {
         let candidates: Vec<String> = snapshot
             .ordered_ids
             .into_iter()
-            .filter(|id| record_by_id.contains_key(id))
+            .filter(|id| {
+                record_by_id
+                    .get(id)
+                    .is_some_and(|record| record.health.is_available(now))
+            })
             .collect();
         if candidates.len() <= 1 {
             return None;

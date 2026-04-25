@@ -2831,6 +2831,12 @@ impl Session {
         turn_context: &TurnContext,
         new_rate_limits: RateLimitSnapshot,
     ) {
+        if let Some(auth_manager) = turn_context.auth_manager.as_deref()
+            && let Some(auth) = auth_manager.auth().await
+            && let Some(record_id) = auth.oauth_record_id()
+        {
+            let _ = auth_manager.oauth_record_rate_limit_status(record_id, &new_rate_limits);
+        }
         {
             let mut state = self.state.lock().await;
             state.set_rate_limits(new_rate_limits);

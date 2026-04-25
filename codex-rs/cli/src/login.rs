@@ -13,6 +13,7 @@ use codex_core::config::Config;
 use codex_login::CLIENT_ID;
 use codex_login::CodexAuth;
 use codex_login::ServerOptions;
+use codex_login::auth::OAuthAccountSummary;
 use codex_login::auth::list_oauth_accounts;
 use codex_login::auth::remove_all_oauth_accounts;
 use codex_login::auth::remove_oauth_account;
@@ -368,7 +369,15 @@ pub async fn run_login_accounts(cli_config_overrides: CliConfigOverrides) -> ! {
         std::process::exit(0);
     }
 
-    eprintln!("ChatGPT accounts:");
+    eprint!("{}", format_login_accounts(&accounts));
+
+    std::process::exit(0);
+}
+
+fn format_login_accounts(accounts: &[OAuthAccountSummary]) -> String {
+    use std::fmt::Write as _;
+
+    let mut output = String::from("ChatGPT accounts:\n");
     for account in accounts {
         let active = if account.active { "*" } else { " " };
         let label = account
@@ -387,13 +396,16 @@ pub async fn run_login_accounts(cli_config_overrides: CliConfigOverrides) -> ! {
             .cooldown_until
             .map(|value| value.to_string())
             .unwrap_or_else(|| "none".to_string());
-        eprintln!(
-            "{active} {label}  id={id}  email={email}  account={account_id}  last_refresh={last_refresh}  cooldown={cooldown}",
-            id = account.record_id
-        );
-    }
 
-    std::process::exit(0);
+        let _ = writeln!(output);
+        let _ = writeln!(output, "{active} {label}");
+        let _ = writeln!(output, "  ID:           {}", account.record_id);
+        let _ = writeln!(output, "  Email:        {email}");
+        let _ = writeln!(output, "  Account:      {account_id}");
+        let _ = writeln!(output, "  Last refresh: {last_refresh}");
+        let _ = writeln!(output, "  Cooldown:     {cooldown}");
+    }
+    output
 }
 
 pub async fn run_logout(

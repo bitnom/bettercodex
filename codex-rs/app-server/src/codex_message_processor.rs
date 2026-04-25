@@ -2058,6 +2058,12 @@ impl CodexMessageProcessor {
             .cloned()
             .unwrap_or_else(|| snapshots[0].clone());
 
+        if let Some(record_id) = auth.oauth_record_id() {
+            let _ = self
+                .auth_manager
+                .oauth_record_rate_limit_status(record_id, &primary);
+        }
+
         Ok((primary, rate_limits_by_limit_id))
     }
 

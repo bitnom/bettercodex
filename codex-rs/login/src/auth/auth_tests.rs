@@ -11,6 +11,9 @@ use codex_app_server_protocol::AuthMode;
 use codex_protocol::account::PlanType as AccountPlanType;
 use codex_protocol::auth::KnownPlan as InternalKnownPlan;
 use codex_protocol::auth::PlanType as InternalPlanType;
+use codex_protocol::protocol::RateLimitReachedType;
+use codex_protocol::protocol::RateLimitSnapshot;
+use codex_protocol::protocol::RateLimitWindow;
 
 use base64::Engine;
 use codex_protocol::config_types::ForcedLoginMethod;
@@ -42,6 +45,41 @@ fn minimal_jwt_with_email(email: &str, account_id: &str) -> String {
 
 fn token_data_with_email(access: &str, refresh: &str, email: &str, account_id: &str) -> TokenData {
     let jwt = minimal_jwt_with_email(email, account_id);
+    let id_token = parse_chatgpt_jwt_claims(&jwt).unwrap_or_else(|err| panic!("parse jwt: {err}"));
+    TokenData {
+        id_token,
+        access_token: access.to_string(),
+        refresh_token: refresh.to_string(),
+        account_id: Some(account_id.to_string()),
+    }
+}
+
+fn token_data_with_identity(
+    access: &str,
+    refresh: &str,
+    email: &str,
+    user_id: &str,
+    account_id: &str,
+) -> TokenData {
+    let header = json!({"alg": "none", "typ": "JWT"});
+    let payload = json!({
+        "email": email,
+        "https://api.openai.com/auth": {
+            "chatgpt_user_id": user_id,
+            "chatgpt_account_id": account_id,
+        }
+    });
+    let encode = |value: &serde_json::Value| {
+        let bytes =
+            serde_json::to_vec(value).unwrap_or_else(|err| panic!("serialize jwt segment: {err}"));
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    };
+    let jwt = format!(
+        "{}.{}.{}",
+        encode(&header),
+        encode(&payload),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"sig")
+    );
     let id_token = parse_chatgpt_jwt_claims(&jwt).unwrap_or_else(|err| panic!("parse jwt: {err}"));
     TokenData {
         id_token,
@@ -440,6 +478,218 @@ async fn load_auth_skips_exhausted_active_oauth_record() {
         auth.get_account_email().as_deref(),
         Some("alpha@example.com")
     );
+}
+
+#[test]
+fn add_oauth_account_keeps_distinct_users_in_same_workspace() {
+    let codex_home = tempdir().expect("tempdir");
+    let shared_account_id = "workspace-123";
+    let first_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_identity(
+            "access-alice",
+            "refresh-alice",
+            "alice@example.com",
+            "user-alice",
+            shared_account_id,
+        ),
+        /*last_refresh*/ None,
+        /*label*/ None,
+    )
+    .expect("add alice");
+    let second_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_identity(
+            "access-bob",
+            "refresh-bob",
+            "bob@example.com",
+            "user-bob",
+            shared_account_id,
+        ),
+        /*last_refresh*/ None,
+        /*label*/ None,
+    )
+    .expect("add bob");
+
+    assert_ne!(first_record, second_record);
+    let accounts = list_oauth_accounts(codex_home.path(), AuthCredentialsStoreMode::File)
+        .expect("list accounts");
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(
+        accounts
+            .iter()
+            .map(|account| account.email.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("alice@example.com"), Some("bob@example.com")]
+    );
+}
+
+#[test]
+fn add_oauth_account_updates_same_user_in_same_workspace() {
+    let codex_home = tempdir().expect("tempdir");
+    let first_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_identity(
+            "access-old",
+            "refresh-old",
+            "old@example.com",
+            "user-123",
+            "workspace-123",
+        ),
+        /*last_refresh*/ None,
+        /*label*/ None,
+    )
+    .expect("add old account");
+    let updated_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_identity(
+            "access-new",
+            "refresh-new",
+            "new@example.com",
+            "user-123",
+            "workspace-123",
+        ),
+        /*last_refresh*/ None,
+        /*label*/ None,
+    )
+    .expect("update account");
+
+    assert_eq!(first_record, updated_record);
+    let accounts = list_oauth_accounts(codex_home.path(), AuthCredentialsStoreMode::File)
+        .expect("list accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].email.as_deref(), Some("new@example.com"));
+    assert_eq!(accounts[0].label.as_deref(), Some("new@example.com"));
+}
+
+#[tokio::test]
+async fn load_auth_skips_oauth_record_with_quota_cooldown_from_rate_limits() {
+    let codex_home = tempdir().expect("tempdir");
+    let limited_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_email(
+            "access-limited",
+            "refresh-limited",
+            "limited@example.com",
+            "account-limited",
+        ),
+        /*last_refresh*/ None,
+        Some("Limited".to_string()),
+    )
+    .expect("add limited account");
+    let fallback_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_email(
+            "access-fallback",
+            "refresh-fallback",
+            "fallback@example.com",
+            "account-fallback",
+        ),
+        /*last_refresh*/ None,
+        Some("Fallback".to_string()),
+    )
+    .expect("add fallback account");
+
+    let manager = AuthManager::shared(
+        codex_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
+    );
+    let reset_at = chrono::DateTime::from_timestamp(
+        (chrono::Utc::now() + chrono::Duration::hours(2)).timestamp(),
+        0,
+    )
+    .expect("future reset timestamp");
+    let snapshot = RateLimitSnapshot {
+        limit_id: Some("codex".to_string()),
+        limit_name: None,
+        primary: Some(RateLimitWindow {
+            used_percent: 100.0,
+            window_minutes: Some(300),
+            resets_at: Some(reset_at.timestamp()),
+        }),
+        secondary: Some(RateLimitWindow {
+            used_percent: 20.0,
+            window_minutes: Some(10_080),
+            resets_at: Some((chrono::Utc::now() + chrono::Duration::days(3)).timestamp()),
+        }),
+        credits: None,
+        plan_type: None,
+        rate_limit_reached_type: Some(RateLimitReachedType::WorkspaceMemberUsageLimitReached),
+    };
+    manager
+        .oauth_record_rate_limit_status(&limited_record, &snapshot)
+        .expect("mark rate limited record");
+
+    let auth = manager.auth().await.expect("auth should load");
+    assert_eq!(auth.oauth_record_id(), Some(fallback_record.as_str()));
+    let accounts = list_oauth_accounts(codex_home.path(), AuthCredentialsStoreMode::File)
+        .expect("list accounts");
+    let limited = accounts
+        .iter()
+        .find(|account| account.record_id == limited_record)
+        .expect("limited account");
+    assert_eq!(limited.health.cooldown_until, Some(reset_at));
+}
+
+#[tokio::test]
+async fn healthy_rate_limits_clear_oauth_quota_cooldown() {
+    let codex_home = tempdir().expect("tempdir");
+    let record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_email(
+            "access-ready",
+            "refresh-ready",
+            "ready@example.com",
+            "account-ready",
+        ),
+        /*last_refresh*/ None,
+        Some("Ready".to_string()),
+    )
+    .expect("add account");
+
+    let manager = AuthManager::shared(
+        codex_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
+    );
+    manager
+        .oauth_record_outcome(
+            &record,
+            /*status_code*/ 429,
+            /*ok*/ false,
+            Some(chrono::Utc::now() + chrono::Duration::hours(1)),
+        )
+        .expect("mark account on cooldown");
+    let snapshot = RateLimitSnapshot {
+        limit_id: Some("codex".to_string()),
+        limit_name: None,
+        primary: Some(RateLimitWindow {
+            used_percent: 50.0,
+            window_minutes: Some(300),
+            resets_at: Some((chrono::Utc::now() + chrono::Duration::hours(1)).timestamp()),
+        }),
+        secondary: None,
+        credits: None,
+        plan_type: None,
+        rate_limit_reached_type: None,
+    };
+    manager
+        .oauth_record_rate_limit_status(&record, &snapshot)
+        .expect("apply healthy rate limits");
+
+    let accounts = list_oauth_accounts(codex_home.path(), AuthCredentialsStoreMode::File)
+        .expect("list accounts");
+    assert_eq!(accounts[0].health.cooldown_until, None);
 }
 
 struct ProviderAuthScript {
