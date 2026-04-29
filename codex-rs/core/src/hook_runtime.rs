@@ -100,6 +100,11 @@ impl From<UserPromptSubmitOutcome> for ContextInjectingHookOutcome {
     }
 }
 
+pub(crate) struct PreToolUseHookOutcome {
+    pub(crate) block_message: Option<String>,
+    pub(crate) updated_input: Option<Value>,
+}
+
 pub(crate) async fn run_pending_session_start_hooks(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
@@ -140,7 +145,7 @@ pub(crate) async fn run_pre_tool_use_hooks(
     tool_use_id: String,
     tool_name: &HookToolName,
     tool_input: &Value,
-) -> Option<String> {
+) -> PreToolUseHookOutcome {
     let request = PreToolUseRequest {
         session_id: sess.conversation_id,
         turn_id: turn_context.sub_id.clone(),
@@ -160,10 +165,11 @@ pub(crate) async fn run_pre_tool_use_hooks(
         hook_events,
         should_block,
         block_reason,
+        updated_input,
     } = sess.hooks().run_pre_tool_use(request).await;
     emit_hook_completed_events(sess, turn_context, hook_events).await;
 
-    if should_block {
+    let block_message = if should_block {
         block_reason.map(|reason| {
             if (tool_name.name() == "Bash" || tool_name.name() == "apply_patch")
                 && let Some(command) = tool_input.get("command").and_then(Value::as_str)
@@ -178,6 +184,11 @@ pub(crate) async fn run_pre_tool_use_hooks(
         })
     } else {
         None
+    };
+
+    PreToolUseHookOutcome {
+        block_message,
+        updated_input,
     }
 }
 

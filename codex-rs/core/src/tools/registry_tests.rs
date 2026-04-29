@@ -1,5 +1,6 @@
 use super::*;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 
 #[derive(Default)]
 struct TestHandler;
@@ -51,5 +52,86 @@ fn handler_looks_up_namespaced_aliases_explicitly() {
         namespaced
             .as_ref()
             .is_some_and(|handler| Arc::ptr_eq(handler, &namespaced_handler))
+    );
+}
+
+#[test]
+fn pre_tool_use_update_rewrites_shell_command_string_arguments() {
+    let mut arguments = json!({
+        "command": "git status",
+        "workdir": "/workspace"
+    })
+    .to_string();
+
+    apply_function_updated_input(&mut arguments, json!({ "command": "rtk git status" }))
+        .expect("updated input should apply");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&arguments).expect("parse updated arguments"),
+        json!({
+            "command": "rtk git status",
+            "workdir": "/workspace"
+        })
+    );
+}
+
+#[test]
+fn pre_tool_use_update_rewrites_shell_command_vector_arguments() {
+    let mut arguments = json!({
+        "command": ["git", "status"],
+        "workdir": "/workspace"
+    })
+    .to_string();
+
+    apply_function_updated_input(&mut arguments, json!({ "command": "rtk git status" }))
+        .expect("updated input should apply");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&arguments).expect("parse updated arguments"),
+        json!({
+            "command": ["rtk", "git", "status"],
+            "workdir": "/workspace"
+        })
+    );
+}
+
+#[test]
+fn pre_tool_use_update_rewrites_exec_command_cmd_arguments() {
+    let mut arguments = json!({
+        "cmd": "git status",
+        "workdir": "/workspace"
+    })
+    .to_string();
+
+    apply_function_updated_input(&mut arguments, json!({ "command": "rtk git status" }))
+        .expect("updated input should apply");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&arguments).expect("parse updated arguments"),
+        json!({
+            "cmd": "rtk git status",
+            "workdir": "/workspace"
+        })
+    );
+}
+
+#[test]
+fn pre_tool_use_update_rewrites_apply_patch_input_arguments() {
+    let mut arguments = json!({
+        "input": "*** Begin Patch\n*** End Patch"
+    })
+    .to_string();
+
+    apply_function_updated_input(
+        &mut arguments,
+        json!({ "command": "*** Begin Patch\n*** Add File: file.txt\n+ok\n*** End Patch" }),
+    )
+    .expect("updated input should apply");
+
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&arguments).expect("parse updated arguments"),
+        json!({
+            "input": "*** Begin Patch\n*** Add File: file.txt\n+ok\n*** End Patch"
+        })
     );
 }
