@@ -8,6 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::SecondsFormat;
 use chrono::Utc;
+use codex_protocol::CODEX_OPENAI_REQUEST_VERSION;
 use codex_protocol::protocol::SessionSource;
 use crypto_box::SecretKey as Curve25519SecretKey;
 use ed25519_dalek::Signer as _;
@@ -253,7 +254,7 @@ pub fn normalize_chatgpt_base_url(chatgpt_base_url: &str) -> String {
 
 pub fn build_abom(session_source: SessionSource) -> AgentBillOfMaterials {
     AgentBillOfMaterials {
-        agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        agent_version: CODEX_OPENAI_REQUEST_VERSION.to_string(),
         agent_harness_id: match &session_source {
             SessionSource::VSCode => "codex-app".to_string(),
             SessionSource::Cli
@@ -409,6 +410,14 @@ mod tests {
         assert_eq!(
             normalize_chatgpt_base_url("https://chatgpt.com/codex"),
             "https://chatgpt.com/backend-api"
+        );
+    }
+
+    #[test]
+    fn build_abom_uses_openai_request_version() {
+        assert_eq!(
+            build_abom(SessionSource::Cli).agent_version,
+            CODEX_OPENAI_REQUEST_VERSION
         );
     }
 }

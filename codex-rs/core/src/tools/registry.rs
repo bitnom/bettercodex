@@ -4,6 +4,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::function_tool::FunctionCallError;
+use crate::hook_runtime::PreToolUseHookOutcome;
 use crate::hook_runtime::record_additional_contexts;
 use crate::hook_runtime::run_post_tool_use_hooks;
 use crate::hook_runtime::run_pre_tool_use_hooks;
@@ -265,12 +266,12 @@ impl ToolRegistry {
         &self,
         invocation: ToolInvocation,
     ) -> Result<AnyToolResult, FunctionCallError> {
+        let mut invocation = invocation;
         let tool_name = invocation.tool_name.clone();
         let display_name = tool_name.display();
         let call_id_owned = invocation.call_id.clone();
         let otel = invocation.turn.session_telemetry.clone();
-        let payload_for_response = invocation.payload.clone();
-        let log_payload = payload_for_response.log_payload();
+        let log_payload = invocation.payload.log_payload();
         let metric_tags = [
             (
                 "sandbox",
@@ -349,21 +350,33 @@ impl ToolRegistry {
             return Err(err);
         }
 
-        if let Some(pre_tool_use_payload) = handler.pre_tool_use_payload(&invocation)
-            && let Some(message) = run_pre_tool_use_hooks(
+        if let Some(pre_tool_use_payload) = handler.pre_tool_use_payload(&invocation) {
+            let PreToolUseHookOutcome {
+                block_message,
+                updated_input,
+            } = run_pre_tool_use_hooks(
                 &invocation.session,
                 &invocation.turn,
                 invocation.call_id.clone(),
                 &pre_tool_use_payload.tool_name,
                 &pre_tool_use_payload.tool_input,
             )
-            .await
-        {
-            let err = FunctionCallError::RespondToModel(message);
-            dispatch_trace.record_failed(&err);
-            return Err(err);
+            .await;
+
+            if let Some(message) = block_message {
+                let err = FunctionCallError::RespondToModel(message);
+                dispatch_trace.record_failed(&err);
+                return Err(err);
+            }
+            if let Some(updated_input) = updated_input
+                && let Err(err) = apply_pre_tool_use_updated_input(&mut invocation, updated_input)
+            {
+                dispatch_trace.record_failed(&err);
+                return Err(err);
+            }
         }
 
+        let log_payload = invocation.payload.log_payload();
         let is_mutating = handler.is_mutating(&invocation).await;
         let response_cell = tokio::sync::Mutex::new(None);
         let invocation_for_tool = invocation.clone();
@@ -496,6 +509,153 @@ impl ToolRegistry {
             }
         }
     }
+}
+
+fn apply_pre_tool_use_updated_input(
+    invocation: &mut ToolInvocation,
+    updated_input: Value,
+) -> Result<(), FunctionCallError> {
+    match &mut invocation.payload {
+        ToolPayload::Function { arguments } => {
+            apply_function_updated_input(arguments, updated_input)
+        }
+        ToolPayload::Custom { input } => {
+            if let Some(command) = updated_input_text_field(updated_input, "command")? {
+                *input = command;
+            }
+            Ok(())
+        }
+        ToolPayload::LocalShell { params } => {
+            if let Some(command) = updated_input_field(updated_input, "command")? {
+                params.command = command_value_to_tokens(command)?;
+            }
+            Ok(())
+        }
+        ToolPayload::Mcp { raw_arguments, .. } => {
+            *raw_arguments = serde_json::to_string(&updated_input).map_err(|err| {
+                FunctionCallError::RespondToModel(format!(
+                    "PreToolUse hook returned unserializable updatedInput: {err}"
+                ))
+            })?;
+            Ok(())
+        }
+        ToolPayload::ToolSearch { .. } => Err(FunctionCallError::RespondToModel(
+            "PreToolUse hook returned updatedInput for unsupported tool payload".to_string(),
+        )),
+    }
+}
+
+fn apply_function_updated_input(
+    arguments: &mut String,
+    updated_input: Value,
+) -> Result<(), FunctionCallError> {
+    let Value::Object(updated_fields) = updated_input else {
+        return Err(FunctionCallError::RespondToModel(
+            "PreToolUse hook returned updatedInput that is not an object".to_string(),
+        ));
+    };
+    let mut arguments_value: Value = serde_json::from_str(arguments).map_err(|err| {
+        FunctionCallError::RespondToModel(format!(
+            "PreToolUse hook could not parse original tool arguments: {err}"
+        ))
+    })?;
+    let Some(arguments_object) = arguments_value.as_object_mut() else {
+        return Err(FunctionCallError::RespondToModel(
+            "PreToolUse hook cannot update non-object tool arguments".to_string(),
+        ));
+    };
+
+    for (key, value) in updated_fields {
+        let target_key = updated_input_target_key(arguments_object, &key).to_string();
+        let value = if target_key == "command"
+            && arguments_object
+                .get("command")
+                .is_some_and(serde_json::Value::is_array)
+        {
+            command_value_to_token_array(value)?
+        } else {
+            value
+        };
+        arguments_object.insert(target_key, value);
+    }
+
+    *arguments = serde_json::to_string(&arguments_value).map_err(|err| {
+        FunctionCallError::RespondToModel(format!(
+            "PreToolUse hook could not serialize updated tool arguments: {err}"
+        ))
+    })?;
+    Ok(())
+}
+
+fn updated_input_target_key<'a>(
+    arguments: &serde_json::Map<String, Value>,
+    updated_key: &'a str,
+) -> &'a str {
+    if updated_key == "command" && !arguments.contains_key("command") {
+        if arguments.contains_key("cmd") {
+            return "cmd";
+        }
+        if arguments.contains_key("input") {
+            return "input";
+        }
+    }
+    updated_key
+}
+
+fn updated_input_field(
+    mut updated_input: Value,
+    field: &str,
+) -> Result<Option<Value>, FunctionCallError> {
+    let Value::Object(ref mut output) = updated_input else {
+        return Err(FunctionCallError::RespondToModel(
+            "PreToolUse hook returned updatedInput that is not an object".to_string(),
+        ));
+    };
+    Ok(output.remove(field))
+}
+
+fn updated_input_text_field(
+    updated_input: Value,
+    field: &str,
+) -> Result<Option<String>, FunctionCallError> {
+    updated_input_field(updated_input, field)?
+        .map(|value| match value {
+            Value::String(text) => Ok(text),
+            _ => Err(FunctionCallError::RespondToModel(format!(
+                "PreToolUse hook returned updatedInput.{field} that is not a string"
+            ))),
+        })
+        .transpose()
+}
+
+fn command_value_to_tokens(value: Value) -> Result<Vec<String>, FunctionCallError> {
+    match value {
+        Value::String(command) => shlex::split(&command).ok_or_else(|| {
+            FunctionCallError::RespondToModel(
+                "PreToolUse hook returned updatedInput.command that could not be parsed"
+                    .to_string(),
+            )
+        }),
+        Value::Array(values) => values
+            .into_iter()
+            .map(|value| match value {
+                Value::String(token) => Ok(token),
+                _ => Err(FunctionCallError::RespondToModel(
+                    "PreToolUse hook returned updatedInput.command with a non-string token"
+                        .to_string(),
+                )),
+            })
+            .collect(),
+        _ => Err(FunctionCallError::RespondToModel(
+            "PreToolUse hook returned updatedInput.command that is not a string or string array"
+                .to_string(),
+        )),
+    }
+}
+
+fn command_value_to_token_array(value: Value) -> Result<Value, FunctionCallError> {
+    command_value_to_tokens(value)
+        .map(|tokens| Value::Array(tokens.into_iter().map(Value::String).collect::<Vec<_>>()))
 }
 
 pub struct ToolRegistryBuilder {

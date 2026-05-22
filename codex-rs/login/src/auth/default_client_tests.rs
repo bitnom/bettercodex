@@ -7,7 +7,7 @@ use pretty_assertions::assert_eq;
 fn test_get_codex_user_agent() {
     let user_agent = get_codex_user_agent();
     let originator = originator().value;
-    let prefix = format!("{originator}/");
+    let prefix = format!("{originator}/{CODEX_OPENAI_REQUEST_VERSION}");
     assert!(user_agent.starts_with(&prefix));
 }
 
@@ -91,23 +91,23 @@ async fn test_create_client_sets_default_headers() {
 
 #[test]
 fn test_invalid_suffix_is_sanitized() {
-    let prefix = "codex_cli_rs/0.0.0";
+    let prefix = format!("codex_cli_rs/{CODEX_OPENAI_REQUEST_VERSION}");
     let suffix = "bad\rsuffix";
 
     assert_eq!(
-        sanitize_user_agent(format!("{prefix} ({suffix})"), prefix),
-        "codex_cli_rs/0.0.0 (bad_suffix)"
+        sanitize_user_agent(format!("{prefix} ({suffix})"), &prefix),
+        format!("codex_cli_rs/{CODEX_OPENAI_REQUEST_VERSION} (bad_suffix)")
     );
 }
 
 #[test]
 fn test_invalid_suffix_is_sanitized2() {
-    let prefix = "codex_cli_rs/0.0.0";
+    let prefix = format!("codex_cli_rs/{CODEX_OPENAI_REQUEST_VERSION}");
     let suffix = "bad\0suffix";
 
     assert_eq!(
-        sanitize_user_agent(format!("{prefix} ({suffix})"), prefix),
-        "codex_cli_rs/0.0.0 (bad_suffix)"
+        sanitize_user_agent(format!("{prefix} ({suffix})"), &prefix),
+        format!("codex_cli_rs/{CODEX_OPENAI_REQUEST_VERSION} (bad_suffix)")
     );
 }
 

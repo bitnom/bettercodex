@@ -4,6 +4,7 @@ use super::protocol::RemoteControlTarget;
 use axum::http::HeaderMap;
 use codex_api::SharedAuthProvider;
 use codex_login::default_client::build_reqwest_client;
+use codex_protocol::CODEX_OPENAI_REQUEST_VERSION;
 use codex_state::RemoteControlEnrollmentRecord;
 use codex_state::StateRuntime;
 use gethostname::gethostname;
@@ -196,7 +197,7 @@ pub(super) async fn enroll_remote_control_server(
         name: server_name.clone(),
         os: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        app_server_version: env!("CARGO_PKG_VERSION"),
+        app_server_version: CODEX_OPENAI_REQUEST_VERSION,
     };
     let client = build_reqwest_client();
     let mut auth_headers = HeaderMap::new();
