@@ -3,6 +3,13 @@ mod agent_path;
 pub mod auth;
 mod thread_id;
 mod tool_name;
+
+/// Codex client version sent on OpenAI request metadata.
+///
+/// Source builds intentionally keep the Rust package version at `0.0.0`, so OpenAI-facing request
+/// metadata must not derive from `CARGO_PKG_VERSION`.
+pub const CODEX_OPENAI_REQUEST_VERSION: &str = "0.129.0";
+
 pub use agent_path::AgentPath;
 pub use thread_id::ThreadId;
 pub use tool_name::ToolName;
