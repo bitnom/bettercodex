@@ -1022,7 +1022,7 @@ async fn rotates_on_payment_required_deactivated_workspace() {
         token_data("access-1", "refresh-1"),
         "add account 1",
     );
-    add_test_oauth_account(
+    let record2 = add_test_oauth_account(
         &codex_home,
         token_data("access-2", "refresh-2"),
         "add account 2",
@@ -1045,11 +1045,9 @@ async fn rotates_on_payment_required_deactivated_workspace() {
 
     let accounts = list_oauth_accounts(codex_home.path(), AuthCredentialsStoreMode::File)
         .expect("list accounts");
-    let account = accounts
-        .iter()
-        .find(|account| account.record_id == record1)
-        .expect("record should exist");
-    assert!(account.health.exhausted_until.is_some());
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].record_id, record2);
+    assert_ne!(accounts[0].record_id, record1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

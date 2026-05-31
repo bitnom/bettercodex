@@ -1824,14 +1824,23 @@ impl OAuthRotationPlan {
                     body,
                     url,
                 })) if status == StatusCode::PAYMENT_REQUIRED => {
-                    let exhausted_until = Utc::now()
-                        + chrono::Duration::from_std(self.config.payment_required_cooldown)
-                            .unwrap_or_else(|_| chrono::Duration::minutes(60));
-                    let _ = self.auth_manager.oauth_record_exhausted(
-                        record_id,
-                        status.as_u16(),
-                        Some(exhausted_until),
-                    );
+                    if is_deactivated_workspace_payment_required_body(body.as_deref()) {
+                        if let Err(err) = self.auth_manager.remove_oauth_record(record_id) {
+                            warn!(
+                                record_id,
+                                "failed to remove deactivated workspace OAuth account: {err}"
+                            );
+                        }
+                    } else {
+                        let exhausted_until = Utc::now()
+                            + chrono::Duration::from_std(self.config.payment_required_cooldown)
+                                .unwrap_or_else(|_| chrono::Duration::minutes(60));
+                        let _ = self.auth_manager.oauth_record_exhausted(
+                            record_id,
+                            status.as_u16(),
+                            Some(exhausted_until),
+                        );
+                    }
                     return Err(ApiError::Transport(TransportError::Http {
                         status,
                         headers,
@@ -1924,6 +1933,20 @@ impl OAuthRotationPlan {
             }
         }
     }
+}
+
+fn is_deactivated_workspace_payment_required_body(body: Option<&str>) -> bool {
+    let Some(body) = body else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    value
+        .get("detail")
+        .and_then(|detail| detail.get("code"))
+        .and_then(serde_json::Value::as_str)
+        == Some("deactivated_workspace")
 }
 
 fn resolve_oauth_rotation_config(

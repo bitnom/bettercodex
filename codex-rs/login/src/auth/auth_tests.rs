@@ -480,6 +480,60 @@ async fn load_auth_skips_exhausted_active_oauth_record() {
     );
 }
 
+#[tokio::test]
+async fn auth_manager_remove_oauth_record_removes_from_store_and_reloads() {
+    let codex_home = tempdir().expect("tempdir");
+    let fallback_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_email(
+            "access-alpha",
+            "refresh-alpha",
+            "alpha@example.com",
+            "account-alpha",
+        ),
+        /*last_refresh*/ None,
+        Some("Alpha".to_string()),
+    )
+    .expect("add alpha account");
+    let removed_record = add_oauth_account(
+        codex_home.path(),
+        AuthCredentialsStoreMode::File,
+        token_data_with_email(
+            "access-beta",
+            "refresh-beta",
+            "beta@example.com",
+            "account-beta",
+        ),
+        /*last_refresh*/ None,
+        Some("Beta".to_string()),
+    )
+    .expect("add beta account");
+
+    let manager = AuthManager::shared(
+        codex_home.path().to_path_buf(),
+        /*enable_codex_api_key_env*/ false,
+        AuthCredentialsStoreMode::File,
+        /*chatgpt_base_url*/ None,
+    );
+    let auth = manager.auth().await.expect("auth should load");
+    assert_eq!(auth.oauth_record_id(), Some(removed_record.as_str()));
+
+    assert!(
+        manager
+            .remove_oauth_record(&removed_record)
+            .expect("remove record")
+    );
+
+    let accounts = list_oauth_accounts(codex_home.path(), AuthCredentialsStoreMode::File)
+        .expect("list accounts");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].record_id, fallback_record);
+
+    let auth = manager.auth().await.expect("auth should reload");
+    assert_eq!(auth.oauth_record_id(), Some(fallback_record.as_str()));
+}
+
 #[test]
 fn add_oauth_account_keeps_distinct_users_in_same_workspace() {
     let codex_home = tempdir().expect("tempdir");

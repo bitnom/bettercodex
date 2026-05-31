@@ -2213,6 +2213,18 @@ impl AuthManager {
         Some(chatgpt_auth_from_record(storage, record))
     }
 
+    pub fn remove_oauth_record(&self, record_id: &str) -> std::io::Result<bool> {
+        let removed = remove_oauth_account(
+            &self.codex_home,
+            self.auth_credentials_store_mode,
+            record_id,
+        )?;
+        if removed {
+            let _ = self.reload();
+        }
+        Ok(removed)
+    }
+
     pub fn oauth_snapshot(&self, namespace: &str) -> std::io::Result<OAuthPoolSnapshot> {
         let storage = self.auth_storage();
         let store = storage.load()?.unwrap_or_default();
